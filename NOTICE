@@ -1,0 +1,32 @@
+SpacemiT VSLAM
+Copyright 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
+
+This product includes software developed at
+SpacemiT (Hangzhou) Technology Co. Ltd. (https://www.spacemit.com/).
+
+Third-party Software Notices
+---------------------------
+
+The default C++ build links to separately installed Eigen (MPL-2.0) and
+OpenCV (Apache-2.0). K3 builds use the vendor-provided Eigen, OpenCV and
+OpenBLAS (BSD-3-Clause). Their original licenses and notices remain with
+those installations; this repository does not redistribute their binaries.
+
+The optional CosPlace adapter uses yaml-cpp. Both the CosPlace and
+ALIKED builds install the ONNX Runtime library supplied by the separate
+SpacemiT stereo_matching component. The ALIKED helper also links to
+the LAS2 stereo matching library. Retain the applicable licenses and
+third-party notices when redistributing those dependencies.
+
+ONNX Runtime and SpacemiT SDK headers are obtained separately with
+their original copyright and license notices. Research model
+metadata, license files and weights are obtained separately. Adapter source
+licenses do not supersede model or dataset licenses. SuperPoint weights
+have separate non-commercial restrictions. GIM, PLNet and quantized
+CosPlace asset permissions and export provenance require separate review.
+
+CosPlace upstream project: https://github.com/gmberton/CosPlace
+Copyright (c) 2022 Gabriele Berton, Carlo Masone, Barbara Caputo
+Upstream repository license: MIT. No upstream CosPlace implementation or
+model weights are included in this source release. The inference adapter
+and place database in this repository are independently written.

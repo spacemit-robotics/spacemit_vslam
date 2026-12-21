@@ -1,0 +1,12 @@
+/build*/
+/install/
+/log/
+.cache/
+__pycache__/
+*.o
+*.so
+*.so.*
+*.a
+*.onnx
+*.onnx.*
+*.onnx_data

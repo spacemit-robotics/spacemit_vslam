@@ -1,0 +1,78 @@
+SPACEMIT_VSLAM_CPP_4 {
+  global:
+    _ZN14spacemit_vslam12localization7SessionC[12]E*;
+    _ZN14spacemit_vslam12localization7SessionD[12]Ev;
+    _ZN14spacemit_vslam12localization7SessionaSE*;
+    _ZN14spacemit_vslam12localization7Session12capabilitiesEv;
+    _ZN14spacemit_vslam12localization7Session5resetEv;
+    _ZN14spacemit_vslam12localization7Session10submit_imuE*;
+    _ZN14spacemit_vslam12localization7Session16submit_disparityE*;
+    _ZN14spacemit_vslam12localization7Session7processE*;
+    _ZNK14spacemit_vslam12localization7Session8featuresE*;
+    _ZNK14spacemit_vslam12localization7Session11pose_inputsE*;
+    _ZNK14spacemit_vslam12localization7Session10trajectoryE*;
+    _ZNK14spacemit_vslam12localization7Session13loop_closuresEv;
+    _ZNK14spacemit_vslam12localization7Session9map_statsEv;
+    _ZNK14spacemit_vslam12localization7Session19capture_observationE*;
+    _ZN14spacemit_vslam12localization19ObservationSnapshotC[12]Ev;
+    _ZN14spacemit_vslam12localization19ObservationSnapshotC[12]ERKS1_;
+    _ZN14spacemit_vslam12localization19ObservationSnapshotC[12]EOS1_;
+    _ZN14spacemit_vslam12localization19ObservationSnapshotD[12]Ev;
+    _ZN14spacemit_vslam12localization19ObservationSnapshotaSERKS1_;
+    _ZN14spacemit_vslam12localization19ObservationSnapshotaSEOS1_;
+    _ZNK14spacemit_vslam12localization19ObservationSnapshot5emptyEv;
+    _ZNK14spacemit_vslam12localization19ObservationSnapshot12timestamp_nsEv;
+  local: *;
+};
+
+SPACEMIT_VSLAM_CPP_5 {
+  global:
+    _ZNK14spacemit_vslam12localization7Session9GetStatusEv;
+} SPACEMIT_VSLAM_CPP_4;
+
+SPACEMIT_VSLAM_CPP_6 {
+  global:
+    _ZN14spacemit_vslam12localization7Session19ConfigureRobotFrameE*;
+    _ZNK14spacemit_vslam12localization7Session13GetRobotStateEv;
+} SPACEMIT_VSLAM_CPP_5;
+
+SPACEMIT_VSLAM_CPP_7 {
+  global:
+    _ZN14spacemit_vslam12localization7Session8save_mapE*;
+    _ZN14spacemit_vslam12localization7Session10relocalizeE*;
+} SPACEMIT_VSLAM_CPP_6;
+
+SPACEMIT_VSLAM_CPP_8 {
+  global:
+    _ZN14spacemit_vslam12localization23project_depth_disparityE*;
+    _ZNK14spacemit_vslam12localization7Session17stereo_projectionEv;
+} SPACEMIT_VSLAM_CPP_7;
+
+SPACEMIT_VSLAM_CPP_9 {
+  global:
+    _ZN14spacemit_vslam12localization7Session25submit_intermediate_imageE*;
+} SPACEMIT_VSLAM_CPP_8;
+
+SPACEMIT_VSLAM_CPP_10 {
+  global:
+    _ZN14spacemit_vslam12localization21ProjectDepthDisparityE*;
+    _ZNK14spacemit_vslam12localization12PlaceOptions9IsEnabledEv;
+    _ZNK14spacemit_vslam12localization19ObservationSnapshot7IsEmptyEv;
+    _ZNK14spacemit_vslam12localization19ObservationSnapshot14GetTimestampNsEv;
+    _ZN14spacemit_vslam12localization7Session15GetCapabilitiesEv;
+    _ZN14spacemit_vslam12localization7Session5ResetEv;
+    _ZN14spacemit_vslam12localization7Session9SubmitImuE*;
+    _ZN14spacemit_vslam12localization7Session23SubmitIntermediateImageE*;
+    _ZN14spacemit_vslam12localization7Session15SubmitDisparityE*;
+    _ZNK14spacemit_vslam12localization7Session19GetStereoProjectionEv;
+    _ZN14spacemit_vslam12localization7Session7ProcessE*;
+    _ZNK14spacemit_vslam12localization7Session11GetFeaturesE*;
+    _ZNK14spacemit_vslam12localization7Session13GetPoseInputsE*;
+    _ZNK14spacemit_vslam12localization7Session13GetTrajectoryE*;
+    _ZNK14spacemit_vslam12localization7Session15GetLoopClosuresEv;
+    _ZNK14spacemit_vslam12localization7Session11GetMapStatsEv;
+    _ZNK14spacemit_vslam12localization7Session18CaptureObservationE*;
+    _ZN14spacemit_vslam12localization7Session10RelocalizeE*;
+    _ZN14spacemit_vslam12localization7Session7SaveMapE*;
+    _ZNK14spacemit_vslam12localization12PlaceOptions7enabledEv;
+} SPACEMIT_VSLAM_CPP_9;

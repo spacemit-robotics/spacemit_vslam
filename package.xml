@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="3">
+    <name>spacemit_vslam</name>
+    <version>0.1.0</version>
+    <description>Stereo visual-inertial localization, map storage and relocalization.</description>
+    <maintainer email="robot_team@spacemit.com">SpacemiT Robot Team</maintainer>
+    <license>Apache-2.0</license>
+    <depend>components/perception/stereo_matching</depend>
+    <system_depend realm="target">libeigen3-dev</system_depend>
+    <system_depend realm="target">libopencv-dev</system_depend>
+    <system_depend realm="target">libyaml-cpp-dev</system_depend>
+    <export>
+        <build_type>cmake</build_type>
+    </export>
+</package>
