@@ -69,7 +69,8 @@ inline vbool32_t ActiveMask(std::size_t vl, std::size_t vlmax) {
 // tail lanes of the last (partial) chunk.
 inline void Accumulate(
     vint32m1_t* accumulator, vint32m1_t values, std::size_t vl, std::size_t vlmax) {
-    *accumulator = __riscv_vadd_vv_i32m1_m(ActiveMask(vl, vlmax), *accumulator, values, vlmax);
+    *accumulator = __riscv_vadd_vv_i32m1_mu(
+        ActiveMask(vl, vlmax), *accumulator, *accumulator, values, vlmax);
 }
 
 inline std::int64_t ReduceSigned(vint32m1_t values, std::size_t vlmax) {
