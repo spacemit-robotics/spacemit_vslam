@@ -1149,7 +1149,7 @@ struct Session::Impl {
                     if (finished->frontend) {
                         bridged_frontend = std::make_unique<vio::StereoFrontend>(*frontend_);
                         const auto bridge = bridged_frontend->AdoptPreparedKeyframe(
-                            *finished->frontend, estimator_->GetMapTrackIds());
+                            *finished->frontend, finished->estimator->GetMapTrackIds());
                         if (bridge.accepted &&
                             bridge.current_left_pose.time_ns == candidate_frame.time_ns &&
                             !bridge.current_tracks.empty()) {

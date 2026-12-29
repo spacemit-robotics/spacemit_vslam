@@ -620,13 +620,22 @@ void CheckDeferredMapping() {
     sl::Options options;
     options.input_mode = sl::InputMode::kStereoInertial;
     options.allow_stationary_initialization = true;
+    options.export_features = true;
     options.mapping.enabled = true;
     options.mapping.asynchronous = false;
     sl::Session session(MakeRig(), options);
     const StereoInput input;
+    // Hide the same half of the scene in both eyes during bootstrap (8 px disparity).
+    StereoInput masked = input;
+    for (int row = 0; row < 240; ++row) {
+        std::fill_n(masked.left.begin() + row * 320 + 160, 160, 0);
+        std::fill_n(masked.right.begin() + row * 320 + 152, 168, 0);
+    }
+    bool checked_landmarks = false;
     std::int64_t next_imu = 0;
     std::optional<std::int64_t> initialized;
     constexpr auto kFrameNs = 50'000'000LL;
+    constexpr auto kRevealDelayNs = 500'000'000LL;
     // Include the 3 s sensor-time keyframe trigger and a full bridge interval.
     constexpr auto kObservationNs = 4'500'000'000LL;
     for (int frame = 0; frame < 180; ++frame) {
@@ -638,8 +647,21 @@ void CheckDeferredMapping() {
             session.SubmitImu(sample);
             next_imu += 5'000'000;
         }
-        const auto result = session.Process(input.GetImages(stamp));
+        const bool revealed = initialized && stamp - *initialized >= kRevealDelayNs;
+        // The first image after adoption must already track the newly visible area.
+        // A later synchronous refresh could otherwise hide a rejected set of new IDs.
+        const auto previous = session.GetTrajectory(1);
+        const auto result = session.Process((revealed ? input : masked).GetImages(stamp));
         Require(result.map_error.empty(), "Map submission failed");
+        if (!checked_landmarks && revealed && !previous.empty() &&
+            previous.back().timestamp_ns >= *initialized + kRevealDelayNs) {
+            const auto features = session.GetFeatures(0);
+            Require(result.imu_fusion_active &&
+                    std::any_of(features.begin(), features.end(),
+                        [](const auto& point) { return point.pixel[0] > 200; }),
+                "New stereo landmarks did not reach live tracking");
+            checked_landmarks = true;
+        }
         if (result.imu_fusion_active && !initialized)
             initialized = stamp;
         if (initialized && stamp - *initialized >= kObservationNs)
@@ -648,6 +670,7 @@ void CheckDeferredMapping() {
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
     const auto poses = session.GetTrajectory();
+    Require(checked_landmarks, "No keyframe adopted after revealing the scene");
     Require(initialized && !poses.empty() &&
             poses.back().timestamp_ns > *initialized + kObservationNs / 2,
         "Post-initialization stereo keyframes never reached the global map");
