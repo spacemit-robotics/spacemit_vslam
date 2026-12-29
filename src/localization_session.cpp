@@ -692,7 +692,7 @@ struct Session::Impl {
         const Eigen::Isometry3d parent_from_camera =
             parent_from_rig * geometry->calibration.rig_from_camera;
         return [geometry, encoder, adapter, parent_from_camera](std::int64_t stamp,
-                   const cv::Mat& raw_left, const cv::Mat& raw_right) {
+            const cv::Mat& raw_left, const cv::Mat& raw_right) {
             const auto left = geometry->RectifyLeft(raw_left);
             cv::Mat right;
             geometry->rectifier.RectifyRight(geometry->cameras[1].PrepareImage(raw_right), &right);
@@ -890,7 +890,7 @@ struct Session::Impl {
                         native_body_from_rig_ * calibration.rig_from_camera)});
                 settings.max_keyframes = vio::GlobalBackendOptions::kMaxKeyframeLimit;
             } else if (map_output_ == MapOutput::kSnapshot && !learned_manifest_.empty() &&
-                       resolved_place_.IsEnabled())
+                resolved_place_.IsEnabled())
                 settings.build_view = MakeViewBuilder(native_body_from_rig_);
             if (options_.mapping.pending_update_limit)
                 settings.queue_capacity =
