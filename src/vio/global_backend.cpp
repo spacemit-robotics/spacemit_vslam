@@ -6,6 +6,7 @@
  */
 #include "vio/global_backend.h"
 
+#include "vio/descriptor_matcher.h"
 #include "vio/global_patch_group.h"
 #include "vio/global_landmark_voxels.h"
 #include <tuple>
@@ -27,8 +28,8 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <opencv2/calib3d.hpp>
-#include <opencv2/features2d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <set>
 #include <stdexcept>
@@ -68,11 +69,6 @@ void WritePose(std::ostream& file, const PoseSample& pose) {
         << pose.orientation.y() << ' ' << pose.orientation.z() << ' ' << pose.orientation.w();
 }
 
-struct Feature {
-    StereoTrackMeasurement measurement;
-    std::array<unsigned char, 32> descriptor{};
-};
-
 struct PatchLandmark {
     std::uint64_t id;
     Eigen::Vector3d point_in_left;
@@ -86,12 +82,8 @@ struct Node {
     // Accumulated odometry distance since the map started. Scalar, so it survives
     // pose-graph corrections far better than a position would.
     double odom_path_m = 0;
-    std::vector<Feature> features;
-    std::vector<Eigen::Vector3f> localization_points;
-    std::vector<std::array<unsigned char, 32>> localization_descriptors;
-    std::vector<Eigen::Vector3f> learned_points;
-    std::vector<float> learned_descriptors;
-    std::vector<float> place_embedding;
+    std::vector<StereoTrackMeasurement> features;
+    GlobalLocalizationView localization;
 };
 
 struct StoredEdge {
@@ -105,7 +97,7 @@ struct Job {
     PoseSample pose, odom_delta;
     Eigen::Vector3d gravity_world = Eigen::Vector3d::Zero();
     std::vector<StereoTrackMeasurement> tracks;
-    cv::Mat rectified_left, raw_right;
+    cv::Mat raw_left, raw_right;
     std::vector<cv::Mat> query_pyramid;
     std::vector<PatchLandmark> patch_landmarks;
 };
@@ -123,24 +115,6 @@ struct MatchResult {
     int pnp_state = 0;
 };
 
-float PatchAngle(const cv::Mat& image, const Eigen::Vector2d& uv) {
-    const int x = static_cast<int>(std::lround(uv.x()));
-    const int y = static_cast<int>(std::lround(uv.y()));
-    if (x < 16 || y < 16 || x + 16 >= image.cols || y + 16 >= image.rows)
-        return 0;
-    double m10 = 0, m01 = 0;
-    for (int dy = -15; dy <= 15; ++dy) {
-        const int radius = static_cast<int>(std::sqrt(225 - dy * dy));
-        const auto* row = image.ptr<unsigned char>(y + dy);
-        for (int dx = -radius; dx <= radius; ++dx) {
-            const double intensity = row[x + dx];
-            m10 += dx * intensity;
-            m01 += dy * intensity;
-        }
-    }
-    return cv::fastAtan2(static_cast<float>(m01), static_cast<float>(m10));
-}
-
 Eigen::Vector3d CameraPointInWorld(
     const Node& node, const Eigen::Vector3d& point_in_left, const WindowCamera& camera) {
     const Eigen::Vector3d body = camera.extrinsics.body_from_camera * point_in_left +
@@ -155,14 +129,7 @@ Eigen::Vector3d WorldPointInCamera(
     return camera.extrinsics.body_from_camera.conjugate() * body;
 }
 
-// Shared geometric tail: RANSAC, spatial support, LM refinement, residual. Both
-// descriptor families funnel through here, so a geometry change cannot apply to one
-// verification path and not the other.
-// hypothesis_minimum > 0 additionally publishes an *unverified* pose estimate when RANSAC
-// finds at least that many inliers but fewer than the acceptance minimum. It exists only as
-// a projection seed for the guided rematch: valid stays false, inliers are still compared
-// against the unchanged minimum, and the caller re-verifies every guided match from scratch,
-// so this path cannot accept a loop on its own.
+// Verify projected correspondences with PnP and spatial support checks.
 MatchResult FinishVerification(MatchResult result, const std::vector<cv::Point3f>& points,
     const std::vector<cv::Point2f>& pixels, const WindowCamera& camera, int minimum,
     int hypothesis_minimum = 0) {
@@ -347,6 +314,20 @@ struct LoopRecallTuning {
 
 }  // namespace
 
+void ProjectLearnedLandmarks(const LearnedFeatureSet& features, const StereoIntrinsics& camera,
+    std::size_t limit, std::vector<Eigen::Vector3f>& points, std::vector<float>& descriptors) {
+    for (const auto& feature : features.features) {
+        if (points.size() >= limit)
+            break;
+        if (!(feature.depth_m > 0.15F) || !std::isfinite(feature.depth_m))
+            continue;
+        const float depth = feature.depth_m;
+        points.emplace_back(static_cast<float>((feature.pixel[0] - camera.cx) / camera.fx) * depth,
+            static_cast<float>((feature.pixel[1] - camera.cy) / camera.fy) * depth, depth);
+        descriptors.insert(descriptors.end(), feature.descriptor.begin(), feature.descriptor.end());
+    }
+}
+
 struct GlobalBackend::Impl {
     GlobalBackendOptions options_;
     // Calibration maps are built once; concurrent rectification writes only to job-local images.
@@ -361,6 +342,7 @@ struct GlobalBackend::Impl {
     std::thread worker_;
     std::exception_ptr error_;
     bool stopping_ = false, joined_ = false, processing_ = false;
+    bool snapshot_finalized_ = false;
     TimeNs last_submitted_ = -1;
     PoseSample last_admitted_pose_;
     PoseSample correction_;
@@ -388,7 +370,7 @@ struct GlobalBackend::Impl {
     // Contended try-lock admission increments this even without queue_mutex.
     std::atomic<std::size_t> dropped_{0};
     std::size_t admitted_ = 0, queue_peak_ = 0, culls_ = 0, loops_ = 0, proposals_ = 0;
-    std::size_t optimizations_ = 0;
+    std::size_t optimizations_ = 0, aliked_views_ = 0, aliked_pairs_ = 0;
     std::size_t peak_nodes_ = 0, peak_points_ = 0, peak_observations_ = 0;
     double backend_ms_ = 0;
     double descriptor_ms_ = 0, proposal_ms_ = 0, verify_ms_ = 0, optimize_ms_ = 0;
@@ -414,7 +396,6 @@ struct GlobalBackend::Impl {
     // 4-inlier buckets; the last bucket also absorbs >= 48.
     std::array<std::size_t, 13> inlier_histogram_{};
     LoopRecallTuning tuning_;
-    cv::Ptr<cv::ORB> orb_;
     std::ofstream events_, history_;
 
     Impl(const StereoCalibration& raw, const WindowCamera& left_camera,
@@ -435,19 +416,12 @@ struct GlobalBackend::Impl {
             if (end && !*end && parsed >= 0 && parsed <= 128)
                 options_.loop_subgraph_nodes = static_cast<std::size_t>(parsed);
         }
-        // Same contract for the loop-edge span gate: the compiled default is the tightened
-        // 1.0 m, and 1.5 reproduces the pre-2026-12 bound. Only a finite value in (0,5] is
-        // honoured; the effective value is written to summary.json so a run cannot be misread.
         if (const char* text = std::getenv("VIO_LOOP_MAX_EDGE_M")) {
             char* end = nullptr;
             const double parsed = std::strtod(text, &end);
             if (end && !*end && std::isfinite(parsed) && parsed > 0 && parsed <= 5)
                 options_.maximum_loop_edge_translation_m = parsed;
         }
-        // Confirmation-chain contract. 1 keeps the last-rejection-clears-the-chain semantics bit
-        // for bit, which is the compiled default; 2..4 keep a pending chain across 1..3
-        // consecutive rejected frames. Read once per backend, out-of-range values fall back to
-        // the compiled default, and the effective value lands in summary.json.
         if (const char* text = std::getenv("VIO_LOOP_CONFIRM_MISSES")) {
             char* end = nullptr;
             const long parsed = std::strtol(text, &end, 10);
@@ -496,7 +470,6 @@ struct GlobalBackend::Impl {
             if (!history_)
                 throw std::runtime_error("cannot create keyframe history");
         }
-        orb_ = cv::ORB::create(static_cast<int>(options_.max_features));
         worker_ = std::thread([this] { RunWorker(); });
     }
 
@@ -508,7 +481,7 @@ struct GlobalBackend::Impl {
             for (const auto& map_node : nodes_) {
                 std::set<std::uint64_t> ids;
                 for (const auto& node_feature : map_node.features)
-                    ids.insert(node_feature.measurement.id);
+                    ids.insert(node_feature.id);
                 for (auto id : ids)
                     ++coverage[id];
             }
@@ -517,7 +490,7 @@ struct GlobalBackend::Impl {
             for (std::size_t i = 1; i + 2 < nodes_.size(); ++i) {
                 std::size_t shared = 0;
                 for (const auto& feature : nodes_[i].features) {
-                    if (coverage.at(feature.measurement.id) >= 4)
+                    if (coverage.at(feature.id) >= 4)
                         ++shared;
                 }
                 bool endpoint = false;
@@ -564,6 +537,9 @@ struct GlobalBackend::Impl {
             problem.edges.push_back({node_index.at(edge.first), node_index.at(edge.second),
                 edge.measurement, edge.translation_sigma, edge.rotation_sigma, edge.loop});
 
+        if (options_.aliked_camera)
+            return problem;
+
         struct Seen {
             std::size_t node;
             const StereoTrackMeasurement* track;
@@ -572,7 +548,7 @@ struct GlobalBackend::Impl {
         std::map<std::uint64_t, std::vector<Seen>> sightings;
         for (std::size_t i = 0; i < nodes_.size(); ++i)
             for (const auto& node_feature : nodes_[i].features)
-                sightings[node_feature.measurement.id].push_back({i, &node_feature.measurement});
+                sightings[node_feature.id].push_back({i, &node_feature});
         // Round-robin through keyframes; shared tracks first. A point budget
         // must not leave the recent half of the map without visual constraints.
         for (int pass = 0; pass < 2; ++pass)
@@ -581,7 +557,7 @@ struct GlobalBackend::Impl {
                     if (slot >= node.features.size() ||
                         problem.points.size() >= options_.max_points)
                         continue;
-                    const auto id = node.features[slot].measurement.id;
+                    const auto id = node.features[slot].id;
                     if (point_index.count(id))
                         continue;
                     const auto& seen = sightings.at(id);
@@ -761,53 +737,6 @@ struct GlobalBackend::Impl {
                     << ",\"ms\":" << result.milliseconds << "}\n";
     }
 
-    void PrepareLocalizationView(const cv::Mat& left_image, const cv::Mat& raw_right, Node* node) {
-        cv::Mat right;
-        rectifier_.RectifyRight(raw_right, &right);
-        std::vector<cv::KeyPoint> keys;
-        cv::Mat descriptors;
-        orb_->detectAndCompute(left_image, cv::noArray(), keys, descriptors);
-        std::vector<TrackPoint> source;
-        for (std::size_t index = 0; index < keys.size(); ++index)
-            source.push_back({index, keys[index].pt, 0.0F});
-        const auto tracked = TrackGridFeatures(left_image, right, source, 15.0, 0.5);
-        for (const auto& match : tracked.points) {
-            const auto points = TriangulateStereo(
-                {keys[match.id].pt}, {match.point}, rectifier_.camera_, 1.5, 40, 0.75);
-            if (points.empty() || points.front().point.z() <= 0.15)
-                continue;
-            std::array<unsigned char, 32> descriptor;
-            std::copy_n(descriptors.ptr<unsigned char>(match.id), 32, descriptor.begin());
-            node->localization_points.push_back(points.front().point.cast<float>());
-            node->localization_descriptors.push_back(descriptor);
-        }
-        StoreLearnedLandmarks(left_image, right, node);
-    }
-
-    // Learned landmarks are metric straight from the adapter's disparity, so they need
-    // no triangulation here: the profile already encodes that depth contract.
-    void StoreLearnedLandmarks(const cv::Mat& left_image, const cv::Mat& right_image, Node* node) {
-        if (!options_.learned_features)
-            return;
-        const auto set = options_.learned_features(left_image, right_image);
-        const auto& camera = rectifier_.camera_;
-        for (const auto& feature : set.features) {
-            if (node->learned_points.size() >= options_.max_features)
-                break;
-            if (!(feature.depth_m > 0.15F))
-                continue;
-            const float depth = feature.depth_m;
-            const Eigen::Vector3f point(
-                static_cast<float>((feature.pixel[0] - camera.cx) / camera.fx) * depth,
-                static_cast<float>((feature.pixel[1] - camera.cy) / camera.fy) * depth, depth);
-            node->learned_points.push_back(point);
-            node->learned_descriptors.insert(node->learned_descriptors.end(),
-                feature.descriptor.begin(), feature.descriptor.end());
-        }
-    }
-
-    // Match each historical observation group independently. Projected pixels are only
-    // search centres: PnP receives coordinates measured in the current image.
     MatchResult PatchProposal(const Node& query, const std::vector<cv::Mat>& pyramid,
         std::size_t* anchor, std::size_t* winner_visible) {
         const auto& intrinsics = left_.intrinsics;
@@ -1030,9 +959,94 @@ struct GlobalBackend::Impl {
             IndexNode(i);
     }
 
+    // Use the source body frame as the PnP world, so the result is an edge in
+    // exactly the same convention as the odometry measurements.
+    MatchResult VerifyAliked(const GlobalLocalizationView& source,
+        const GlobalLocalizationView& query, int minimum, std::vector<float>& scratch) const {
+        constexpr float kRatio = 0.72F;
+        constexpr std::size_t kDimension = 128;
+        const auto& camera = *options_.aliked_camera;
+        const auto& k = camera.intrinsics;
+        const auto pairs = spacemit_vslam::localization::MatchDescriptors(
+            query.learned_descriptors.data(), query.learned_points.size(),
+            source.learned_descriptors.data(), source.learned_points.size(),
+            kDimension, kRatio, scratch);
+        if (pairs.size() < static_cast<std::size_t>(minimum))
+            return {};
+        std::vector<cv::Point3f> points;
+        std::vector<cv::Point2f> pixels;
+        for (const auto& pair : pairs) {
+            const auto& xyz = source.learned_points[pair.view_index];
+            const auto& uv = query.learned_points[pair.query_index];
+            const Eigen::Vector3d body = camera.extrinsics.body_from_camera * xyz.cast<double>() +
+                camera.extrinsics.camera_origin_in_body;
+            points.emplace_back(body.x(), body.y(), body.z());
+            pixels.emplace_back(k.fx * uv.x() / uv.z() + k.cx, k.fy * uv.y() / uv.z() + k.cy);
+        }
+        return FinishVerification({}, points, pixels, camera, minimum);
+    }
+
+    // Shortlist nonlocal pairs on the complete recording. CosPlace embeddings are
+    // unit length. Only bidirectionally consistent ALIKED measurements enter PGO.
+    void AddAlikedLoops() {
+        constexpr std::size_t kMinGap = 20, kTopK = 5, kSpacing = 6;
+        constexpr double kMaxCycleM = 0.15, kMaxCycleRad = 0.05;
+        constexpr int kMinInliers = 40;
+        std::set<std::pair<std::size_t, std::size_t>> candidates;
+        for (std::size_t i = 0; i < nodes_.size(); ++i) {
+            const auto& a = nodes_[i].localization.embedding;
+            if (a.empty())
+                continue;
+            std::vector<std::pair<float, std::size_t>> scores;
+            for (std::size_t j = 0; j < nodes_.size(); ++j) {
+                const auto& b = nodes_[j].localization.embedding;
+                if (std::max(i, j) - std::min(i, j) < kMinGap || a.size() != b.size())
+                    continue;
+                scores.emplace_back(-std::inner_product(a.begin(), a.end(), b.begin(), 0.0F), j);
+            }
+            const auto count = std::min(kTopK, scores.size());
+            std::partial_sort(scores.begin(), scores.begin() + count, scores.end());
+            for (std::size_t rank = 0; rank < count; ++rank)
+                candidates.insert(std::minmax(i, scores[rank].second));
+        }
+        aliked_pairs_ = candidates.size();
+        std::vector<std::pair<int, StoredEdge>> verified;
+        std::vector<float> scratch;
+        for (const auto& [i, j] : candidates) {
+            const auto& a = nodes_[i].localization;
+            const auto& b = nodes_[j].localization;
+            const auto forward = VerifyAliked(a, b, kMinInliers, scratch);
+            if (!forward.valid)
+                continue;
+            const auto reverse = VerifyAliked(b, a, options_.min_inliers, scratch);
+            if (!reverse.valid)
+                continue;
+            const auto cycle = Compose(forward.world_from_body, reverse.world_from_body);
+            if (cycle.position.norm() > kMaxCycleM ||
+                Eigen::AngleAxisd(cycle.orientation).angle() > kMaxCycleRad)
+                continue;
+            verified.emplace_back(forward.inliers, StoredEdge{nodes_[i].id, nodes_[j].id,
+                forward.world_from_body, 0.15, 0.04, true});
+        }
+        std::stable_sort(verified.begin(), verified.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::set<std::uint64_t> used;
+        for (const auto& candidate : verified) {
+            const auto& edge = candidate.second;
+            const auto nearby = [&](std::uint64_t id) {
+                return std::max(id, edge.first) - std::min(id, edge.first) < kSpacing ||
+                    std::max(id, edge.second) - std::min(id, edge.second) < kSpacing;
+            };
+            if (std::any_of(used.begin(), used.end(), nearby))
+                continue;
+            edges_.push_back(edge);
+            used.insert(edge.first);
+            used.insert(edge.second);
+        }
+    }
+
     void Process(Job job) {
         const auto begin = Clock::now();
-        const cv::Mat& rectified = job.rectified_left;
         Node node;
         node.id = next_id_++;
         node.odom = job.pose;
@@ -1048,41 +1062,24 @@ struct GlobalBackend::Impl {
         node.patch_landmarks = std::move(job.patch_landmarks);
         if (initialization_gravity_world_.isZero(0) && job.gravity_world.norm() > 1e-6)
             initialization_gravity_world_ = job.gravity_world;
-        std::vector<cv::KeyPoint> keypoints;
-        for (std::size_t i = 0; i < job.tracks.size(); ++i) {
-            const auto& uv = job.tracks[i].left;
-            cv::KeyPoint point(cv::Point2f(uv.x(), uv.y()), 31);
-            // Provided keypoints do not acquire an orientation from compute().
-            // Use the circular patch intensity centroid without detecting new points.
-            point.angle = PatchAngle(rectified, uv);
-            point.class_id = i;
-            keypoints.push_back(point);
-        }
-        if (options_.place_embedding) {
-            try {
-                node.place_embedding = options_.place_embedding(rectified);
-            } catch (const std::exception& error) {
-                std::cerr << "place_embedding_failed " << error.what() << std::endl;
-                node.place_embedding.clear();
-            }
-        }
-        cv::Mat descriptors;
-        // Worker-side cost attribution. These timers are steady_clock reads per keyframe, so
-        // they explain where an async-backend regression came from without guessing.
+        // Track IDs and stereo observations feed culling and BA for live mapping.
+        node.features = std::move(job.tracks);
         const auto descriptor_begin = Clock::now();
-        orb_->compute(rectified, keypoints, descriptors);
-        for (std::size_t i = 0; i < keypoints.size(); ++i) {
-            Feature feature;
-            feature.measurement = job.tracks.at(keypoints[i].class_id);
-            std::copy(descriptors.ptr<unsigned char>(i), descriptors.ptr<unsigned char>(i) + 32,
-                feature.descriptor.begin());
-            node.features.push_back(feature);
-        }
-        if (!job.raw_right.empty())
-            PrepareLocalizationView(rectified, job.raw_right, &node);
+        if (options_.build_view && !job.raw_right.empty())
+            node.localization = options_.build_view(node.pose.time_ns, job.raw_left, job.raw_right);
         if (!nodes_.empty())
             edges_.push_back({nodes_.back().id, node.id, job.odom_delta});
         descriptor_ms_ += Milliseconds(descriptor_begin);
+        if (options_.aliked_camera) {
+            // Keep every offline pose until the single global solve. No rolling
+            // culling, patch proposals or per-keyframe map copies in this mode.
+            if (nodes_.size() >= GlobalBackendOptions::kMaxKeyframeLimit)
+                throw std::runtime_error("Offline pose graph exceeds SDK keyframe capacity");
+            if (!node.localization.embedding.empty())
+                ++aliked_views_;
+            nodes_.push_back(std::move(node));
+            return;
+        }
         std::size_t anchor = nodes_.size(), pool_size = 0;
         MatchResult verified;
         if (node.id >= last_loop_ + 3) {
@@ -1251,25 +1248,15 @@ struct GlobalBackend::Impl {
 
     std::shared_ptr<const GlobalLocalizationMap> SnapshotForLocalization() const {
         auto views = std::make_shared<GlobalLocalizationMap>();
-        Eigen::Isometry3d body_from_camera = Eigen::Isometry3d::Identity();
-        body_from_camera.linear() = left_.extrinsics.body_from_camera.toRotationMatrix();
-        body_from_camera.translation() = left_.extrinsics.camera_origin_in_body;
         for (const auto& node : nodes_) {
-            GlobalLocalizationView view;
-            view.timestamp_ns = node.pose.time_ns;
+            if (node.localization.learned_points.size() < kMinMapLandmarks)
+                continue;
+            auto view = node.localization;
             Eigen::Isometry3d map_from_body = Eigen::Isometry3d::Identity();
             map_from_body.linear() = node.pose.orientation.toRotationMatrix();
             map_from_body.translation() = node.pose.position;
-            view.map_from_camera = map_from_body * body_from_camera;
-            view.camera_points = node.localization_points;
-            view.descriptors = node.localization_descriptors;
-            // The configured descriptor family survives a frame with no usable depths.
-            view.learned_profile = options_.learned_features ? AlikedAdapter::GetProfile() : "";
-            view.learned_points = node.learned_points;
-            view.learned_descriptors = node.learned_descriptors;
-            view.embedding = node.place_embedding;
-            if (view.camera_points.size() >= 20 || view.learned_points.size() >= 20)
-                views->push_back(std::move(view));
+            view.map_from_camera = map_from_body * node.localization.map_from_camera;
+            views->push_back(std::move(view));
         }
         return views;
     }
@@ -1279,11 +1266,14 @@ struct GlobalBackend::Impl {
         trajectory.reserve(nodes_.size());
         for (const auto& node : nodes_)
             trajectory.push_back(node.pose);
-        auto snapshot = options_.retain_localization_snapshot ? SnapshotForLocalization() : nullptr;
+        auto snapshot = options_.build_view && !options_.aliked_camera
+            ? SnapshotForLocalization() : nullptr;
         std::lock_guard<std::mutex> lock(correction_mutex_);
         localization_snapshot_ = std::move(snapshot);
         completed_.integrated = next_id_;
         completed_.verified_loops = loops_;
+        completed_.aliked_views = aliked_views_;
+        completed_.aliked_pairs = aliked_pairs_;
         completed_.optimizations = optimizations_;
         completed_trajectory_.swap(trajectory);
     }
@@ -1291,7 +1281,7 @@ struct GlobalBackend::Impl {
     void GetSnapshot(const std::string& name) {
         auto problem = GetProblem();
         std::ofstream file(output_ / name);
-        file << std::setprecision(17) << "VIO_GLOBAL_MAP 1\n";
+        file << std::setprecision(17) << "VIO_GLOBAL_MAP 2\n";
         file << nodes_.size() << ' ' << problem.points.size() << ' ' << problem.observations.size()
             << ' ' << edges_.size() << '\n';
         for (const auto& camera : problem.cameras) {
@@ -1310,13 +1300,10 @@ struct GlobalBackend::Impl {
             file << ' ';
             WritePose(file, node.pose);
             file << ' ' << node.features.size() << '\n';
-            for (const auto& feature : node.features) {
-                const auto& measurement = feature.measurement;
+            for (const auto& measurement : node.features) {
                 file << measurement.id << ' ' << measurement.has_stereo << ' '
                     << measurement.left.transpose() << ' ' << measurement.right.transpose() << ' '
                     << measurement.point_in_left.transpose();
-                for (auto byte : feature.descriptor)
-                    file << ' ' << static_cast<int>(byte);
                 file << '\n';
             }
         }
@@ -1461,6 +1448,26 @@ struct GlobalBackend::Impl {
             throw std::runtime_error("global summary write failed");
     }
 
+    // A synchronous SaveMap can precede Stop. Persist the same final solution,
+    // and avoid solving it again unless more keyframes have been integrated.
+    void FinalizeSnapshot() {
+        if (nodes_.empty() || snapshot_finalized_)
+            return;
+        if (options_.aliked_camera) {
+            if (!aliked_views_)
+                throw std::runtime_error("No ALIKED views available for offline PGO");
+            AddAlikedLoops();
+        }
+        Optimize();
+        if (options_.aliked_camera)
+            loops_ = std::count_if(edges_.begin(), edges_.end(),
+                [](const StoredEdge& edge) { return edge.loop; });
+        else
+            RebuildIndex();
+        PublishState();
+        snapshot_finalized_ = true;
+    }
+
     void RunWorker() {
         ConfigureBackendAffinity("vio_pgo");
         try {
@@ -1475,6 +1482,7 @@ struct GlobalBackend::Impl {
                     queue_.pop_front();
                     processing_ = true;
                 }
+                snapshot_finalized_ = false;
                 Process(std::move(job));
                 PublishState();
                 {
@@ -1485,11 +1493,7 @@ struct GlobalBackend::Impl {
             }
             if (!output_.empty())
                 GetSnapshot("map_before_final.txt");
-            if (!nodes_.empty()) {
-                Optimize();
-                RebuildIndex();
-                PublishState();
-            }
+            FinalizeSnapshot();
             if (!output_.empty())
                 Save();
         } catch (...) {
@@ -1525,7 +1529,7 @@ GlobalBackend::~GlobalBackend() {
 }
 
 bool GlobalBackend::Submit(const OnlineFrame& frame, const PoseSample& pose, const cv::Mat& image,
-    const Eigen::Vector3d& gravity_world, const cv::Mat* raw_right) {
+    const Eigen::Vector3d& gravity_world, const cv::Mat* raw_right, const cv::Mat* sensor_left) {
     auto& backend = *impl_;
     if (!frame.keyframe)
         return false;
@@ -1570,19 +1574,19 @@ bool GlobalBackend::Submit(const OnlineFrame& frame, const PoseSample& pose, con
         job.odom_delta = RelativeGlobalPose(backend.last_admitted_pose_, pose);
         job.odom_delta.time_ns = pose.time_ns;
     }
-    // Spatial distribution is inherited from the frontend. Uniform index sampling
-    // caps ownership and does not change the frontend's own point budget.
-    const auto count = std::min(frame.tracks.size(), backend.options_.max_features);
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto& track = frame.tracks[i * frame.tracks.size() / count];
-        if (track.left.allFinite() && track.right.allFinite() &&
-            (!track.has_stereo || (track.point_in_left.allFinite() && track.point_in_left.z() > 0)))
-            job.tracks.push_back(track);
-    }
-    // remap writes a fresh current image, independent of the caller's buffer.
-    backend.rectifier_.RectifyLeft(image, &job.rectified_left);
-    {
-        cv::buildPyramid(job.rectified_left, job.query_pyramid, 2);
+    if (!backend.options_.aliked_camera) {
+        // Spatial distribution is inherited from the frontend. Uniform index sampling
+        // caps ownership and does not change the frontend's own point budget.
+        const auto count = std::min(frame.tracks.size(), backend.options_.max_features);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& track = frame.tracks[i * frame.tracks.size() / count];
+            if (track.left.allFinite() && track.right.allFinite() &&
+                (!track.has_stereo || (track.point_in_left.allFinite() && track.point_in_left.z() > 0)))
+                job.tracks.push_back(track);
+        }
+        cv::Mat rectified_left;
+        backend.rectifier_.RectifyLeft(image, &rectified_left);
+        cv::buildPyramid(rectified_left, job.query_pyramid, 2);
         std::set<std::uint64_t> seen;
         for (const auto& measurement : job.tracks) {
             if (!measurement.has_stereo || !seen.insert(measurement.id).second)
@@ -1593,9 +1597,10 @@ bool GlobalBackend::Submit(const OnlineFrame& frame, const PoseSample& pose, con
                 job.patch_landmarks.push_back(std::move(landmark));
         }
     }
-    if (backend.options_.retain_localization_snapshot && raw_right) {
+    if (backend.options_.build_view && raw_right) {
         if (raw_right->type() != CV_8UC1 || raw_right->size() != image.size())
             throw std::runtime_error("invalid right image for localization mapping");
+        job.raw_left = (sensor_left ? *sensor_left : image).clone();
         job.raw_right = raw_right->clone();
     }
     if (!acquire(lock))
@@ -1633,8 +1638,15 @@ GlobalBackendStats GlobalBackend::GetStats() const {
     return stats;
 }
 
-std::shared_ptr<const GlobalLocalizationMap> GlobalBackend::GetLocalizationSnapshot() const {
+std::shared_ptr<const GlobalLocalizationMap> GlobalBackend::GetLocalizationSnapshot() {
     auto& backend = *impl_;
+    if (backend.options_.drain_after_submit) {
+        // Keep the worker idle from Drain through publication. Stop would otherwise
+        // run its final solve concurrently, and Submit could enqueue a new node.
+        const std::scoped_lock exclusive(backend.stop_mutex_, backend.submit_mutex_);
+        Drain();
+        backend.FinalizeSnapshot();
+    }
     std::lock_guard<std::mutex> lock(backend.correction_mutex_);
     return backend.localization_snapshot_;
 }

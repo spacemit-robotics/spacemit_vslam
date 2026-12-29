@@ -28,15 +28,7 @@ void RequireRejected(const fs::path& destination, const vio::GlobalLocalizationM
 }
 
 void CheckMapPublication(const fs::path& root) {
-    vio::GlobalLocalizationView orb;
-    orb.camera_points.assign(20, Eigen::Vector3f(1, 1, 2));
-    orb.descriptors.resize(orb.camera_points.size());
-    const auto legacy = root / "legacy";
-    sl::WriteMap(legacy, "orb", kCalibration, {orb});
-    if (sl::IsLearnedArchive(sl::LoadMap(legacy, "orb", kCalibration)))
-        throw std::runtime_error("ORB export changed descriptor family");
-
-    auto empty = orb;
+    vio::GlobalLocalizationView empty;
     empty.learned_profile = vio::AlikedAdapter::GetProfile();
     const auto path = root / "learned";
     RequireRejected(path, {empty});
@@ -45,7 +37,7 @@ void CheckMapPublication(const fs::path& root) {
 
     vio::GlobalLocalizationView learned;
     learned.learned_profile = empty.learned_profile;
-    learned.learned_points.assign(20, Eigen::Vector3f(1, 1, 2));
+    learned.learned_points.assign(vio::kMinMapLandmarks, Eigen::Vector3f(1, 1, 2));
     learned.learned_descriptors.resize(learned.learned_points.size() * 128);
     // The binary writer opens its staging file before checking place embeddings.
     learned.embedding = {1};
@@ -53,11 +45,11 @@ void CheckMapPublication(const fs::path& root) {
     if (fs::exists(path))
         throw std::runtime_error("Failed binary write left a pending map");
 
-    learned.embedding.clear();
-    sl::WriteMap(path, "aliked", kCalibration, {orb, empty, learned});
-    RequireRejected(path, {orb});
-    if (fs::exists(path / "map.yaml") || fs::exists(path / ".pending.bin") ||
-        !sl::IsLearnedArchive(sl::LoadMap(path, "aliked", kCalibration)))
+    learned.embedding.assign(512, 0.0F);
+    learned.embedding.front() = 1.0F;
+    sl::WriteMap(path, "aliked", kCalibration, {empty, learned});
+    RequireRejected(path, {learned});
+    if (fs::exists(path / ".pending.bin") || !sl::LoadMap(path, "aliked", kCalibration))
         throw std::runtime_error("Later learned view was lost or replaced");
 
     const auto reserved = root / "reserved";

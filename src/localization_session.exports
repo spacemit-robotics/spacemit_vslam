@@ -76,3 +76,9 @@ SPACEMIT_VSLAM_CPP_10 {
     _ZN14spacemit_vslam12localization7Session7SaveMapE*;
     _ZNK14spacemit_vslam12localization12PlaceOptions7enabledEv;
 } SPACEMIT_VSLAM_CPP_9;
+
+SPACEMIT_VSLAM_CPP_11 {
+  global:
+    _ZN14spacemit_vslam12localization7Session18FinalizeTrajectoryEv;
+    _ZN14spacemit_vslam12localization7Session20BuildLocalizationMapE*;
+} SPACEMIT_VSLAM_CPP_10;

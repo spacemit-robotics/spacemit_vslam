@@ -124,10 +124,10 @@ public:
      * @param max_features Maximum retained point budget.
      * @param geometric_lk_retry Retry a failed lightweight PnP with full LK;
      * disabled by default and subject to the same geometric validation.
-     * @param detection_threads One or two workers for built-in GFTT grid cells;
+     * @param detection_threads One or two workers for built-in grid detector cells;
      * two workers preserve serial pixels/IDs and reject custom detectors.
      * @param stereo_candidate_budget Optional post-initialization keyframe-only
-     * GFTT pool, capped to this many candidates before stereo; retained mapping
+     * built-in detector pool, capped to this many candidates before stereo; retained mapping
      * observations remain bounded by the initialized feature budget.
      * @param parallel_lines Detect built-in LSD on a persistent worker while the
      * same image is point-tracked. Joins before point-line validation or failure.
@@ -189,7 +189,7 @@ public:
      * @brief Prepare a value-owned tracking state and optional deferred stereo task.
      * Does not modify this frontend. The returned tracking observations are real
      * current left-image measurements; deferred frames contain no right observations.
-     * Initialized ordinary keyframes may defer standard GFTT/LSD stereo work.
+     * Initialized ordinary keyframes may defer standard detector/LSD stereo work.
      * Initialization, forced handoff and depth-refresh recovery remain synchronous.
      * Custom callbacks and line factors are rejected to avoid sharing mutable captures.
      * Caller must own each returned state exclusively; cross-frame adoption of a
@@ -220,6 +220,10 @@ public:
 
 private:
     friend class StereoKeyframePreparation;
+    // Drop the reference image, tracked features and landmarks of a broken chain
+    // so the next Advance() re-acquires a fresh stereo keyframe instead of
+    // tracking against an image the camera no longer sees.
+    void DiscardVisualChain();
     StereoFrontendResult Advance(TimeNs time, const cv::Mat& left, const cv::Mat& right,
         const MotionEstimate* prediction, bool force_keyframe, bool defer_optional_keyframe,
         StereoKeyframePreparation::Impl* preparation = nullptr, bool export_pose_inputs = false,
@@ -285,6 +289,8 @@ private:
     KeyframeOptions keyframe_;
     KeyframeLowMatchState keyframe_low_match_;
     bool estimator_initialized_ = false;
+    // Consecutive Process() failures; bounds the retry chain in Advance().
+    int consecutive_failures_ = 0;
     int frames_since_keyframe_ = 0;
     int keyframe_stride_phase_ = 0;
     TimeNs last_keyframe_time_ = -1;
@@ -346,6 +352,8 @@ struct InertialCalibration {
     bool frontend_predicted_lk = true;
     bool frontend_geometric_lk_retry = false;
     bool frontend_interleave_grid = false;
+    // "gftt" selects the built-in grid detector mode, which uses FAST-9 unless
+    // SPACEMIT_VSLAM_DETECTOR=gftt asks for GFTT; other values select research models.
     std::string frontend_detector = "gftt";
     // Research runner pins the registered model next to the copied config.
     std::string superpoint_model;

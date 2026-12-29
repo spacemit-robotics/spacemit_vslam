@@ -442,8 +442,7 @@ struct RelocalizationRequest {
     // With no prior the saved map is searched using its stored visual descriptors.
     std::optional<PosePrior> prior;
     SearchRegion search;
-    // Optional injected features. Empty selects the map's built-in detector, which
-    // only hand-crafted descriptor profiles accept.
+    // Optional ALIKED features in the rectified left image. Empty requests SDK extraction.
     LocalFeatureSet features;
 };
 
@@ -487,9 +486,7 @@ struct MapOptions {
     std::uint32_t observation_retention_ms = 5000;
     std::uint32_t pending_update_limit = 0;
     std::uint32_t trajectory_limit = 0;
-    // Model manifest for the ALIKED/LAS2 adapter. When set, the retained map stores
-    // learned descriptors for relocalization, which is what a search without the
-    // hand-crafted detector needs. Empty keeps the built-in descriptor family.
+    // ALIKED inference manifest. Saving localization views also requires a CosPlace model.
     std::string learned_feature_manifest;
     // Retained keyframes double as relocalization views, so density sets recall. The
     // library caps this at its own limit.
@@ -497,8 +494,8 @@ struct MapOptions {
     // Optional root for diagnostics. Session creation and each reset create a
     // separate run_* directory with events.jsonl, summary.json and keyframe trajectories.
     std::string telemetry_directory;
-    // Reserved for SDK ABI compatibility; ignored by geometric loop verification.
-    // learned_feature_manifest still controls descriptors for map relocalization.
+    // For trajectory export, an explicit learned_feature_manifest selects ALIKED
+    // loop verification with CosPlace retrieval before global pose graph optimization.
     bool loop_verify_learned = true;
 };
 
@@ -545,8 +542,7 @@ struct Options {
     // Submit scheduled keyframes asynchronously; only effective with
     // asynchronous_processing, and overridable through VIO_ASYNC_KEYFRAMES.
     bool asynchronous_keyframes = true;
-    // Run the ALIKED/LAS2 adapter on the captured pair when a learned map needs query
-    // descriptors and the caller injected none.
+    // Extract ALIKED on the rectified left image when the caller supplies no features.
     bool extract_query_features = true;
     bool rectified_input = false;
     bool allow_stationary_initialization = false;
@@ -579,6 +575,9 @@ enum class Capability : std::uint64_t {
     Monocular = kMonocular,
 };
 
+/// Choose a pose-only first pass when a separate process builds the localization database.
+enum class MapOutput : std::uint8_t { kSnapshot, kTrajectoryOnly };
+
 // Serialize inputs, mutation and queries on one caller sequence. Inputs share
 // one monotonic clock; no shift is added here. Stereo image times differ <1 ms.
 // Map callbacks can run inline or on an internal worker and must not reenter,
@@ -595,6 +594,8 @@ public:
      * @throws std::invalid_argument for invalid calibration or unsupported options.
      */
     Session(const RigCalibration& rig, const Options& options = {});  // NOLINT(runtime/explicit)
+    /// As above, with explicit control over descriptor retention in the mapping backend.
+    Session(const RigCalibration& rig, const Options& options, MapOutput output);
     ~Session();
     Session(Session&&) noexcept;
     Session& operator=(Session&&) noexcept;
@@ -674,6 +675,22 @@ public:
 
     /// Return up to maximum_poses mapped poses. Zero applies only the configured trajectory limit.
     std::vector<TimedPose> GetTrajectory(std::uint32_t maximum_poses = 0) const;
+
+    /// Drain the mapping worker and return the final optimized rig poses.
+    /// No further frames may be submitted until Reset(). Throws if mapping is disabled.
+    std::vector<TimedPose> FinalizeTrajectory();
+
+    /**
+     * @brief Build a CosPlace + ALIKED map from frozen map-from-rig poses without tracking.
+     * @param request Destination for a new map. Existing directories are rejected.
+     * @param poses Strictly increasing keyframe exposures in visual map coordinates.
+     * @param load_images Return the matching raw stereo pair, valid until the next call.
+     * @return Number of views with usable 3D landmarks. Runs on the caller sequence.
+     * @throws std::exception on missing models, invalid input or a failed export.
+     */
+    std::size_t BuildLocalizationMap(const MapExportRequest& request,
+        const std::vector<TimedPose>& poses,
+        const std::function<std::vector<InputImage>(std::int64_t)>& load_images);
 
     /// Return loop poses. The current backend exports only counts and returns an empty vector.
     std::vector<TimedPose> GetLoopClosures() const;

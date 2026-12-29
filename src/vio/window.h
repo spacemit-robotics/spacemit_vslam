@@ -87,7 +87,10 @@ struct WindowResult {
 WindowResult OptimizeWindow(WindowProblem* problem, const WindowOptions& options = {});
 // Conditional solve: map and all earlier states remain fixed; only the final
 // state and its newest IMU/visual constraints participate. Does not build a prior.
-WindowResult OptimizeCurrentState(WindowProblem* problem, const WindowOptions& options = {});
+// `min_observations` lowers the 12-observation floor for the weak-support retry;
+// the default keeps the published contract.
+WindowResult OptimizeCurrentState(
+    WindowProblem* problem, const WindowOptions& options = {}, std::size_t min_observations = 12);
 PriorLinearization LinearizeWindowPrior(
     const WindowPrior& prior, const std::vector<InertialState>& states);
 

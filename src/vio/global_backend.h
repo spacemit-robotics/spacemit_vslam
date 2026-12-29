@@ -25,11 +25,20 @@ namespace vio {
 struct OnlineFrame;
 struct PoseSample;
 struct StereoCalibration;
+struct StereoIntrinsics;
 struct WindowCamera;
 
-// Learned landmark set for one keyframe. When a provider is configured the retained
-// map records learned descriptors for relocalization, while loop closure keeps its
-// own descriptor family: the two consumers need different matchers, not one format.
+// One physical exposure contributes a CosPlace embedding and rectified ALIKED landmarks.
+struct GlobalLocalizationView {
+    std::int64_t timestamp_ns = 0;
+    Eigen::Isometry3d map_from_camera = Eigen::Isometry3d::Identity();
+    std::string learned_profile;
+    std::vector<Eigen::Vector3f> learned_points;
+    // Row major, learned_profile sized descriptors per point.
+    std::vector<float> learned_descriptors;
+    std::vector<float> embedding;
+};
+
 struct GlobalBackendOptions {
     // The retained map is what map relocalization later searches, so its density sets
     // the recall floor: a query only relocalizes against a view near its own pose.
@@ -56,30 +65,14 @@ struct GlobalBackendOptions {
     // A loop edge asserts that two keyframes are the same place, so its own translation
     // must be near zero. Accepted closures measure 0.05-0.92 m and false ones 1.55-29 m,
     // which is a clean separation the correction bound alone does not express.
-    // A 1.0 m bound first dropped flat_slow from 18 to 15 because a rejected candidate
-    // cleared the pending confirmation chain (see confirmation_miss_tolerance below).
-    // Once that chain is allowed to survive one missing frame the 1.0 m bound accepts
-    // 18/11/9 loops with a 0.947 m worst edge and 21 inliers (2026-12-04 A/B), so it is
-    // the default. VIO_LOOP_MAX_EDGE_M in (0,5] overrides it per process; 1.5 keeps the
-    // single 1.248 m / 20 inlier edge that this bound rejects.
     double maximum_loop_edge_translation_m = 1.0;
     double maximum_loop_edge_rotation_rad = 0.6;
     // Measured vertical drift on the 542 s run is 6.51 m, so a 1 m bound rejects every
     // loop that would remove it -- including the ones a closure is supposed to prove.
     double maximum_vertical_correction_m = 10.0;
     int confirmation_frames = 2;
-    // A frame with no accepted candidate is evidence about that frame's candidate, not about a
-    // chain that is already pending: the usual cause is that this frame's own candidate tripped
-    // the loop-edge span gate (or fell below min_inliers) while the chain's source frame is
-    // still the same place. Historically any such frame cleared the chain, so a good candidate
-    // followed by one weak frame could only restart the count at 1 and the chain died before
-    // confirmation_frames was reached. This is how many consecutive such frames are tolerated
-    // before the chain is cleared: 1 is the historical behaviour (clear on the first rejected
-    // frame), 2..4 keep the chain across 1..3 of them. No value relaxes the chain's own
-    // consistency test, and since that test bounds the gap to two keyframes, values above 2
-    // cannot extend a chain any further today. Default 2 (2026-12-04 A/B): with a 1.0 m loop
-    // edge bound it recovers flat_slow 15 -> 18 while keeping the rejected weak edge out, and
-    // it leaves flat_fast (11) and live (9) unchanged. VIO_LOOP_CONFIRM_MISSES overrides it.
+    // Tolerate missed candidates without relaxing the two-keyframe consistency check.
+    // A value of one clears the pending chain on the first rejected frame.
     std::size_t confirmation_miss_tolerance = 2;
     // Independent switches support frozen-input ablations. Defaults retain quality checks.
     bool switchable_loops = true, post_solve_gate = true, vertical_gate = true;
@@ -93,39 +86,26 @@ struct GlobalBackendOptions {
     // poses, and the post-solve gate then deletes the one edge that carried it. The
     // solver budget is cheap next to descriptor matching, so it is the binding limit.
     int solver_iterations = 40;
-    bool retain_localization_snapshot = false;
-    // Supplied by the caller because the adapter lives outside this library. Left
-    // empty, the retained map keeps hand-crafted descriptors only.
-    std::function<LearnedFeatureSet(const cv::Mat& left, const cv::Mat& right)> learned_features;
-    // Optional global place descriptor provider: one unit-length embedding per view.
-    std::function<std::vector<float>(const cv::Mat& left)> place_embedding;
+    // Only a mapping session with both models retains localization images and descriptors.
+    std::function<GlobalLocalizationView(std::int64_t, const cv::Mat&, const cv::Mat&)> build_view;
+    // Offline loop features use the rectified model camera, independent of VIO projection.
+    std::shared_ptr<const WindowCamera> aliked_camera;
     bool bundle_adjustment = false, graph_regularizer = true, float_reduction = false;
 };
 
 struct GlobalBackendStats {
     std::size_t admitted = 0, dropped = 0, integrated = 0, verified_loops = 0, optimizations = 0;
+    std::size_t aliked_views = 0, aliked_pairs = 0;
 };
 
-struct GlobalLocalizationView {
-    std::int64_t timestamp_ns = 0;
-    Eigen::Isometry3d map_from_camera = Eigen::Isometry3d::Identity();
-    std::vector<Eigen::Vector3f> camera_points;
-    std::vector<std::array<unsigned char, 32>> descriptors;
-    // Learned relocalization landmarks, parallel to the hand-crafted ones above.
-    // Empty when no provider was configured, which is how a saved map declares its
-    // own descriptor family.
-    std::string learned_profile;
-    std::vector<Eigen::Vector3f> learned_points;
-    // Row major, learned_profile sized descriptors per point.
-    std::vector<float> learned_descriptors;
-    // Optional global place embedding (unit length). Empty when the mapping run had
-    // no place encoder, which keeps the search on the full-view scan.
-    std::vector<float> embedding;
-};
+// Unproject ALIKED detections with valid stereo depths in the rectified left frame.
+// Both live and frozen-trajectory exports use the same depth and descriptor ordering.
+void ProjectLearnedLandmarks(const LearnedFeatureSet& features, const StereoIntrinsics& camera,
+    std::size_t limit, std::vector<Eigen::Vector3f>& points, std::vector<float>& descriptors);
 
 using GlobalLocalizationMap = std::vector<GlobalLocalizationView>;
 
-// Optional backend owns its worker and bounded map. No CosPlace queries.
+// Optional backend owns its worker and bounded map.
 // Each backend writes to a fresh subdirectory of the output root. Empty disables logging.
 // Call methods from one tracking sequence. Stop surfaces worker/IO errors.
 class GlobalBackend {
@@ -142,12 +122,14 @@ public:
     // Zero means unavailable; once known, the backend retains it for this mapping run.
     bool Submit(const OnlineFrame& frame, const PoseSample& pose, const cv::Mat& raw_left,
         const Eigen::Vector3d& gravity_world = Eigen::Vector3d::Zero(),
-        const cv::Mat* raw_right = nullptr);
+        const cv::Mat* raw_right = nullptr, const cv::Mat* sensor_left = nullptr);
     // Applies the most recently committed correction; never modifies local estimator state.
     PoseSample Correct(const PoseSample& pose);
     // Read the latest completed worker state without waiting for accepted work.
     GlobalBackendStats GetStats() const;
-    std::shared_ptr<const GlobalLocalizationMap> GetLocalizationSnapshot() const;
+    // Synchronous mapping exports the final graph. Live mapping returns the last
+    // completed snapshot without waiting for the producer or the worker.
+    std::shared_ptr<const GlobalLocalizationMap> GetLocalizationSnapshot();
     std::vector<PoseSample> GetTrajectory(std::size_t maximum_poses = 0) const;
     // Wait for accepted work without final optimization. Propagates worker errors.
     void Drain();

@@ -44,7 +44,8 @@ TrackResult RefineStereoSeeds(const cv::Mat& left, const cv::Mat& right,
 
 class StereoRectifier {
 public:
-    explicit StereoRectifier(const StereoCalibration& calibration);
+    // Localization matches a dense, zero-disparity fisheye pair. Tracking keeps its LK grid.
+    explicit StereoRectifier(const StereoCalibration& calibration, bool localization = false);
     void Rectify(const cv::Mat& left, const cv::Mat& right, cv::Mat* output_left,
         cv::Mat* output_right) const;
     void RectifyLeft(const cv::Mat& image, cv::Mat* output) const;
@@ -56,6 +57,17 @@ public:
      * Return false for rays outside the calibrated rectified image.
      */
     bool RectifyPoint(cv::Point2f pixel, bool right, cv::Point2f& rectified) const;
+    /**
+     * Same projection with an explicit field-of-view bound instead of the
+     * rectified-image bounds test. The virtual pinhole sees only the central
+     * part of an equidistant rig, and the texture of a scene often sits at the
+     * sensor border: depth only needs the virtual camera coordinates, so the
+     * in-view test rejects good matches. `tan_limit` bounds the ray angle
+     * (0 keeps the in-view test). Rays the lens model cannot invert or that
+     * fall behind the virtual camera still return false.
+     */
+    bool RectifyPointWide(
+        cv::Point2f pixel, bool right, cv::Point2f& rectified, double tan_limit) const;
     /** Convert a predicted left stereo pixel to the LK image for optical flow. */
     cv::Point2f GetTrackingPixel(cv::Point2f rectified) const;
     StereoIntrinsics camera_;

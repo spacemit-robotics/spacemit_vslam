@@ -112,7 +112,7 @@ GlobalProblem ReadGlobalMap(std::istream& input) {
     int version;
     std::size_t nodes, points, observations, edges;
     if (!(input >> marker >> version >> nodes >> points >> observations >> edges) ||
-        marker != "VIO_GLOBAL_MAP" || version != 1 || nodes > 128 || points > 8192 ||
+        marker != "VIO_GLOBAL_MAP" || version != 2 || nodes > 1024 || points > 8192 ||
         observations > 131072 || edges > 4096)
         throw std::runtime_error("invalid global map header/budgets");
     for (int i = 0; i < 2; ++i) {
@@ -154,11 +154,6 @@ GlobalProblem ReadGlobalMap(std::istream& input) {
                 double value;
                 if (!(input >> value) || !std::isfinite(value))
                     throw std::runtime_error("invalid map feature coordinate");
-            }
-            for (int k = 0; k < 32; ++k) {
-                int byte;
-                if (!(input >> byte) || byte < 0 || byte > 255)
-                    throw std::runtime_error("invalid map descriptor");
             }
         }
     }

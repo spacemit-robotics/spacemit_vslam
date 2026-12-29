@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "vio/global_solver.h"
+#include "vio/global_backend.h"
 #ifdef VIO_GLOBAL_EXPLICIT_QR
 #include "vio/global_qr.h"
 #endif
@@ -106,7 +107,9 @@ void ValidatePose(const PoseSample& pose) {
 }
 
 void ValidateGlobalProblem(const GlobalProblem& problem, const GlobalSolverOptions& options) {
-    if (problem.poses.empty() || problem.poses.size() > 256 || problem.points.size() > 8192 ||
+    // Offline PGO retains the full trajectory. Keep the smaller bound for joint BA.
+    const auto pose_limit = options.bundle_adjustment ? 256 : GlobalBackendOptions::kMaxKeyframeLimit;
+    if (problem.poses.empty() || problem.poses.size() > pose_limit || problem.points.size() > 8192 ||
         problem.observations.size() > 131072 || problem.edges.size() > 4096 ||
         options.iterations < 1 || options.iterations > 100 || !std::isfinite(options.damping) ||
         options.damping <= 0 || !std::isfinite(options.huber) || options.huber <= 0 ||

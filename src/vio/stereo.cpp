@@ -15,6 +15,7 @@
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
+#include "vio/lk_pyramid.h"
 #include <stdexcept>
 
 namespace vio {
@@ -115,20 +116,26 @@ TrackResult RefineStereoSeeds(const cv::Mat& left, const cv::Mat& right,
         return result;
     }
     const cv::Size window(15, 15);
-    const cv::TermCriteria iterations(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, .01);
+    // One derivative pyramid per image, shared by both directions; the seeds are
+    // refined at level zero only, exactly as the previous single-level call.
+    std::vector<cv::Mat> left_pyramid, right_pyramid;
+    cv::buildOpticalFlowPyramid(
+        left, left_pyramid, window, 0, true, cv::BORDER_REFLECT_101, cv::BORDER_CONSTANT, false);
+    cv::buildOpticalFlowPyramid(
+        right, right_pyramid, window, 0, true, cv::BORDER_REFLECT_101, cv::BORDER_CONSTANT, false);
     std::vector<unsigned char> forward_ok, reverse_ok;
     std::vector<float> forward_error, reverse_error;
     auto target = seeds;
-    cv::calcOpticalFlowPyrLK(left, right, source, target, forward_ok, forward_error, window, 0,
-        iterations, cv::OPTFLOW_USE_INITIAL_FLOW);
+    LkTrackPyramid(left_pyramid, right_pyramid, source, target, forward_ok, forward_error,
+        window.width, 0, cv::OPTFLOW_USE_INITIAL_FLOW);
     for (std::size_t i = 0; i < target.size(); ++i)
         if (!forward_ok[i] || !std::isfinite(target[i].x) || !std::isfinite(target[i].y)) {
             forward_ok[i] = 0;
             target[i] = seeds[i];
         }
     auto reverse = source;
-    cv::calcOpticalFlowPyrLK(right, left, target, reverse, reverse_ok, reverse_error, window, 0,
-        iterations, cv::OPTFLOW_USE_INITIAL_FLOW);
+    LkTrackPyramid(right_pyramid, left_pyramid, target, reverse, reverse_ok, reverse_error,
+        window.width, 0, cv::OPTFLOW_USE_INITIAL_FLOW);
     for (std::size_t i = 0; i < target.size(); ++i) {
         const auto inside = [&](cv::Point2f point) {
             return point.x >= 5 && point.x < left.cols - 5 && point.y >= 5 &&
@@ -324,18 +331,23 @@ TrackResult MatchStereoPatches(const cv::Mat& left, const cv::Mat& right,
     return merged;
 }
 
-StereoRectifier::StereoRectifier(const StereoCalibration& calibration)
+StereoRectifier::StereoRectifier(const StereoCalibration& calibration, bool localization)
     : size_(calibration.width, calibration.height) {
     ValidateStereoCalibration(calibration);
     cv::Mat r0, r1, p0, p1, q;
-    // Keep the virtual cameras of the former fisheye -> pinhole -> rectified
-    // path, including the baseline, IMU rotation and external disparity grid.
     sparse_fisheye_ = calibration.sparse_fisheye;
-    const cv::Mat zero = cv::Mat::zeros(1, 4, CV_64F);
-    cv::stereoRectify(calibration.left_k, sparse_fisheye_ ? zero : calibration.left_d,
-        calibration.right_k, sparse_fisheye_ ? zero : calibration.right_d, size_,
-        calibration.right_from_left_rotation, calibration.right_from_left_translation, r0, r1, p0,
-        p1, q, cv::CALIB_ZERO_DISPARITY, 0.0, size_);
+    if (localization && sparse_fisheye_) {
+        cv::fisheye::stereoRectify(calibration.left_k, calibration.left_d, calibration.right_k,
+            calibration.right_d, size_, calibration.right_from_left_rotation,
+            calibration.right_from_left_translation, r0, r1, p0, p1, q,
+            cv::CALIB_ZERO_DISPARITY, size_, 0.0, 1.0);
+    } else {
+        const cv::Mat zero = cv::Mat::zeros(1, 4, CV_64F);
+        cv::stereoRectify(calibration.left_k, sparse_fisheye_ ? zero : calibration.left_d,
+            calibration.right_k, sparse_fisheye_ ? zero : calibration.right_d, size_,
+            calibration.right_from_left_rotation, calibration.right_from_left_translation, r0, r1,
+            p0, p1, q, cv::CALIB_ZERO_DISPARITY, 0.0, size_);
+    }
     if (std::abs(p1.at<double>(1, 3)) > 1e-8 || p1.at<double>(0, 3) >= -1e-8)
         throw std::runtime_error("only horizontal positive-disparity stereo rigs supported");
     camera_ = {p0.at<double>(0, 0), p0.at<double>(1, 1), p0.at<double>(0, 2), p0.at<double>(1, 2),
@@ -376,6 +388,11 @@ bool StereoRectifier::IsUsingSensorPixels() const {
 }
 
 bool StereoRectifier::RectifyPoint(cv::Point2f pixel, bool right, cv::Point2f& rectified) const {
+    return RectifyPointWide(pixel, right, rectified, 0.0);
+}
+
+bool StereoRectifier::RectifyPointWide(
+    cv::Point2f pixel, bool right, cv::Point2f& rectified, double tan_limit) const {
     if (!sparse_fisheye_) {
         rectified = pixel;
         return true;
@@ -425,6 +442,8 @@ bool StereoRectifier::RectifyPoint(cv::Point2f pixel, bool right, cv::Point2f& r
         return false;
     rectified = {static_cast<float>(camera_.fx * ray[0] / ray[2] + camera_.cx),
         static_cast<float>(camera_.fy * ray[1] / ray[2] + camera_.cy)};
+    if (tan_limit > 0.0)
+        return std::abs(ray[0] / ray[2]) <= tan_limit && std::abs(ray[1] / ray[2]) <= tan_limit;
     return rectified.x >= 0 && rectified.x < size_.width && rectified.y >= 0 &&
         rectified.y < size_.height;
 }
