@@ -6,9 +6,11 @@
  */
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <opencv2/features2d.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -18,6 +20,7 @@
 #include <thread>
 
 #include "vio/foundation.h"
+#include "vio/lk_pyramid.h"
 
 namespace vio {
 namespace {
@@ -257,6 +260,8 @@ void ValidateOpticalFlowOptions(const OpticalFlowOptions& options) {
         throw std::runtime_error("invalid optical flow window or pyramid level");
 }
 
+// Every pyramidal LK of the frontend goes through vio::LkTrackPyramid, which
+// selects the RVV window kernels when the inputs are derivative pyramids.
 namespace {
 TrackResult TrackInputs(cv::InputArray previous, cv::InputArray current, cv::Size size,
     const std::vector<TrackPoint>& features, double max_error, double max_distance,
@@ -291,10 +296,8 @@ TrackResult TrackInputs(cv::InputArray previous, cv::InputArray current, cv::Siz
                 forward[i].x >= size.width || forward[i].y >= size.height)
                 forward[i] = from[i];
     }
-    cv::calcOpticalFlowPyrLK(previous, current, from, forward, status_f, error_f,
-        cv::Size(options.window_size, options.window_size), options.max_level,
-        cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, .01),
-        initial ? cv::OPTFLOW_USE_INITIAL_FLOW : 0);
+    LkTrackPyramid(previous, current, from, forward, status_f, error_f, options.window_size,
+        options.max_level, initial ? cv::OPTFLOW_USE_INITIAL_FLOW : 0);
     // Failed forward estimates must never be passed back to LK as invalid coordinates.
     for (std::size_t i = 0; i < forward.size(); ++i)
         if (!IsFinite(forward[i]) || !status_f[i]) {
@@ -345,10 +348,8 @@ TrackResult TrackInputs(cv::InputArray previous, cv::InputArray current, cv::Siz
                     returned[j] = guess;
                 }
             }
-            cv::calcOpticalFlowPyrLK(current, previous, selected, returned, valid, error_b,
-                cv::Size(options.window_size, options.window_size), options.max_level,
-                cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, .01),
-                seeded ? cv::OPTFLOW_USE_INITIAL_FLOW : 0);
+            LkTrackPyramid(current, previous, selected, returned, valid, error_b,
+                options.window_size, options.max_level, seeded ? cv::OPTFLOW_USE_INITIAL_FLOW : 0);
             for (std::size_t j = 0; j < indices.size(); ++j) {
                 backward[indices[j]] = returned[j];
                 status_b[indices[j]] = valid[j];
@@ -356,8 +357,8 @@ TrackResult TrackInputs(cv::InputArray previous, cv::InputArray current, cv::Siz
         }
     } else
 #endif
-        cv::calcOpticalFlowPyrLK(current, previous, forward, backward, status_b, error_b,
-            cv::Size(options.window_size, options.window_size), options.max_level);
+        LkTrackPyramid(current, previous, forward, backward, status_b, error_b, options.window_size,
+            options.max_level, 0);
     TrackResult result;
     result.points.reserve(features.size());
     for (std::size_t i = 0; i < features.size(); ++i) {
@@ -410,6 +411,72 @@ namespace {
 // sequence - and the map built from it - identical to the single-threaded path.
 constexpr std::size_t kLkSplitMinimum = 48;
 
+// The split lane used to be a fresh std::thread on every call. OpenCV keeps the
+// TLS data of a thread id forever (cv::TLSDataContainer), so a new thread per
+// frame leaked its per-thread LK buffers (~800 B/frame live). Reuse one lane
+// per calling thread: the work still runs on a second core, and the thread's
+// OpenCV state is allocated once.
+class ReusableLane {
+public:
+    ReusableLane() : worker_([this] { RunWorker(); }) {}
+
+    ~ReusableLane() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_one();
+        if (worker_.joinable())
+            worker_.join();
+    }
+
+    ReusableLane(const ReusableLane&) = delete;
+    ReusableLane& operator=(const ReusableLane&) = delete;
+
+    void Submit(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            done_ = false;
+            task_ = std::move(task);
+        }
+        ready_.notify_one();
+    }
+
+    void Wait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        finished_.wait(lock, [this] { return done_; });
+    }
+
+private:
+    void RunWorker() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                ready_.wait(lock, [this] { return stopping_ || static_cast<bool>(task_); });
+                if (!task_) {
+                    if (stopping_)
+                        return;
+                    continue;
+                }
+                task.swap(task_);
+            }
+            task();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                done_ = true;
+            }
+            finished_.notify_one();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_, finished_;
+    std::function<void()> task_;
+    bool stopping_ = false, done_ = false;
+    std::thread worker_;
+};
+
 TrackResult TrackSplit(const std::vector<TrackPoint>& features, double max_error,
     double max_distance,
     const std::function<TrackResult(
@@ -421,7 +488,8 @@ TrackResult TrackSplit(const std::vector<TrackPoint>& features, double max_error
     const std::vector<TrackPoint> tail(middle, features.end());
     TrackResult tail_result;
     std::exception_ptr tail_error;
-    std::thread worker([&] {
+    thread_local ReusableLane lane;
+    lane.Submit([&] {
         try {
             tail_result = run(tail, nullptr);
         } catch (...) {
@@ -435,7 +503,7 @@ TrackResult TrackSplit(const std::vector<TrackPoint>& features, double max_error
     } catch (...) {
         head_error = std::current_exception();
     }
-    worker.join();
+    lane.Wait();
     if (head_error)
         std::rethrow_exception(head_error);
     if (tail_error)
@@ -520,7 +588,8 @@ TrackResult TrackGridFeaturesPredicted(const TrackingPyramid& previous,
         tail_initial(initial.begin() + middle, initial.end());
     TrackResult tail_result;
     std::exception_ptr tail_error;
-    std::thread worker([&] {
+    thread_local ReusableLane lane;
+    lane.Submit([&] {
         try {
             tail_result = PredictRange(
                 previous, current, tail, tail_initial, max_error, max_distance, options);
@@ -536,7 +605,7 @@ TrackResult TrackGridFeaturesPredicted(const TrackingPyramid& previous,
     } catch (...) {
         head_error = std::current_exception();
     }
-    worker.join();
+    lane.Wait();
     if (head_error)
         std::rethrow_exception(head_error);
     if (tail_error)

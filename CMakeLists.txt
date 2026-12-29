@@ -43,6 +43,7 @@ add_library(vio_algorithm STATIC
     src/vio/keyframe.cpp
     src/vio/learned_recovery.cpp
     src/vio/line_factor.cpp
+    src/vio/lk_pyramid.cpp
     src/vio/marginalization.cpp
     src/vio/numerical_runtime.cpp
     src/vio/online.cpp
@@ -62,6 +63,21 @@ add_library(vio_algorithm STATIC
 target_compile_features(vio_algorithm PUBLIC cxx_std_17)
 target_include_directories(vio_algorithm PUBLIC src ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(vio_algorithm PUBLIC Eigen3::Eigen ${OpenCV_LIBS} Threads::Threads)
+
+option(VIO_LK_RVV "Use RISC-V vector instructions in pyramidal LK" ${k3_default})
+if(VIO_LK_RVV)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
+        message(FATAL_ERROR "VIO_LK_RVV requires a riscv64 target")
+    endif()
+    target_sources(vio_algorithm PRIVATE src/vio/lk_pyramid_rvv.cpp)
+    set_source_files_properties(src/vio/lk_pyramid_rvv.cpp PROPERTIES
+        COMPILE_OPTIONS "-march=rv64gcv;-mabi=lp64d")
+    target_compile_definitions(vio_algorithm PRIVATE VIO_LK_RVV_KERNEL=1)
+endif()
+option(VIO_LK_COMPACT_BACKWARD "Check backward LK only on accepted forward tracks" OFF)
+if(VIO_LK_COMPACT_BACKWARD)
+    target_compile_definitions(vio_algorithm PRIVATE VIO_LK_COMPACT_BACKWARD=1)
+endif()
 
 # Both shared libraries use the same frame processing and map format.
 add_library(vio_session OBJECT
@@ -166,12 +182,10 @@ if(SPACEMIT_VSLAM_WITH_COSPLACE)
     target_compile_definitions(spacemit_vslam_place PRIVATE SPACEMIT_VSLAM_ENABLE_COSPLACE=1)
 endif()
 if(SPACEMIT_VSLAM_WITH_ALIKED)
-    find_package(stereo_matching CONFIG REQUIRED HINTS "${CMAKE_INSTALL_PREFIX}")
     add_executable(vio_aliked_las2 tools/vio_aliked_las2.cpp)
     target_compile_features(vio_aliked_las2 PRIVATE cxx_std_17)
-    target_include_directories(vio_aliked_las2 PRIVATE "${LAS2_ROOT}/include" ${OpenCV_INCLUDE_DIRS})
-    target_link_libraries(vio_aliked_las2 PRIVATE las2_runtime
-        stereo_matching::stereo_matching ${OpenCV_LIBS})
+    target_include_directories(vio_aliked_las2 PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(vio_aliked_las2 PRIVATE las2_runtime ${OpenCV_LIBS})
     install(TARGETS vio_aliked_las2 RUNTIME DESTINATION bin)
 endif()
 
@@ -198,6 +212,25 @@ if(BUILD_TESTING)
         SPACEMIT_VSLAM_KEYFRAME_SCHEDULING=$<BOOL:${SPACEMIT_VSLAM_KEYFRAME_SCHEDULING}>
         SPACEMIT_VSLAM_KEYFRAME_INTERVAL=${SPACEMIT_VSLAM_KEYFRAME_INTERVAL})
     add_test(NAME spacemit_vslam_status COMMAND spacemit_vslam_status_tests)
+    if(SPACEMIT_VSLAM_KEYFRAME_SCHEDULING)
+        add_test(NAME spacemit_vslam_deferred_mapping
+            COMMAND spacemit_vslam_status_tests --deferred-mapping)
+        set_tests_properties(spacemit_vslam_deferred_mapping PROPERTIES
+            ENVIRONMENT "VIO_ASYNC_KEYFRAMES=1;VIO_SDK_ASYNC_INITIALIZATION=0")
+    endif()
+    add_test(NAME spacemit_vslam_recover_before_reset
+        COMMAND spacemit_vslam_status_tests --recover-before-reset)
+    add_test(NAME spacemit_vslam_recover_disabled
+        COMMAND spacemit_vslam_status_tests --recover-disabled)
+    foreach(test_name IN ITEMS frontend_detector frontend_recapture lk_pyramid tracking_health)
+        add_executable(spacemit_vslam_${test_name}_tests test/${test_name}_test.cpp)
+        target_link_libraries(spacemit_vslam_${test_name}_tests PRIVATE vio_algorithm)
+        add_test(NAME spacemit_vslam_${test_name} COMMAND spacemit_vslam_${test_name}_tests)
+    endforeach()
+    if(VIO_LK_RVV)
+        target_compile_definitions(spacemit_vslam_lk_pyramid_tests PRIVATE
+            VIO_TEST_LK_RVV=1 VIO_LK_RVV_KERNEL=1)
+    endif()
     add_test(NAME spacemit_vslam_sparse_fisheye
              COMMAND spacemit_vslam_status_tests --sparse-fisheye)
     add_test(NAME spacemit_vslam_fisheye_gftt

@@ -52,8 +52,8 @@ sl::RigCalibration MakeRig() {
 }
 
 struct StereoInput {
-    StereoInput() : left(320 * 240), right(left.size()) {
-        unsigned int seed = 12345;
+    explicit StereoInput(unsigned int pattern_seed = 12345) : left(320 * 240), right(left.size()) {
+        unsigned int seed = pattern_seed;
         for (auto& pixel : left) {
             seed = seed * 1664525U + 1013904223U;
             pixel = 20 + (seed >> 24) % 210;
@@ -398,7 +398,7 @@ void CheckInertialFusion() {
     std::fill(blank.left.begin(), blank.left.end(), 0);
     std::fill(blank.right.begin(), blank.right.end(), 0);
     const auto last_visual = *saved.latest_image_timestamp_ns;
-    for (; next_imu_ns <= last_visual + 1'005'000'000; next_imu_ns += 5'000'000) {
+    for (; next_imu_ns <= last_visual + 4'100'000'000; next_imu_ns += 5'000'000) {
         sl::InertialSample sample;
         sample.timestamp_ns = next_imu_ns;
         sample.acceleration_m_s2 = {1.0F, 0.0F, 9.81F};
@@ -416,11 +416,30 @@ void CheckInertialFusion() {
             "Short PnP loss must propagate actual IMU without renewing visual availability");
     }
     const auto timed_out = session.Process(blank.GetImages(last_visual + 1'000'000'001));
-    Require(!timed_out.image_pose.tracking_from_body &&
+    // The bridge timeout does not rebuild the world frame immediately: recovery
+    // before reset is on by default, so this frame forces a recovery keyframe
+    // and keeps the epoch alive with the held pose.
+    Require(timed_out.image_pose.tracking_from_body && timed_out.visual_only_fallback &&
+            session.GetStatus().local_tracking == sl::LocalTrackingStatus::kVisualOnly &&
             session.GetStatus().local_reason == sl::LocalTrackingReason::kTrackingTimeout &&
+            session.GetStatus().local_reset_id == saved.local_reset_id &&
+            session.GetStatus().last_fused_pose_timestamp_ns == last_visual,
+        "Loss beyond one second must attempt recovery before rebuilding the epoch");
+    for (const auto dt : {2'000'000'002LL, 3'000'000'003LL}) {
+        const auto retry = session.Process(blank.GetImages(last_visual + dt));
+        Require(retry.image_pose.tracking_from_body && retry.visual_only_fallback &&
+                session.GetStatus().local_tracking == sl::LocalTrackingStatus::kVisualOnly &&
+                session.GetStatus().local_reset_id == saved.local_reset_id,
+            "Recovery attempts must not rebuild the world frame");
+    }
+    const auto exhausted = session.Process(blank.GetImages(last_visual + 4'000'000'004));
+    // Three attempts spent: the next deadline rebuilds the epoch but still
+    // exports the held pose for this frame instead of dropping it to LOST.
+    Require(exhausted.image_pose.tracking_from_body && exhausted.visual_only_fallback &&
+            session.GetStatus().local_tracking == sl::LocalTrackingStatus::kVisualOnly &&
             session.GetStatus().local_reset_id == saved.local_reset_id + 1 &&
             !session.GetStatus().last_fused_pose_timestamp_ns,
-        "Loss beyond one second must start a fresh local epoch");
+        "Loss beyond one second must start a fresh local epoch with a held pose");
     session.Reset();
     Require(!session.GetStatus().last_fused_pose_timestamp_ns,
         "Reset retained a fused pose from the old coordinate frame");
@@ -595,6 +614,68 @@ void CheckSparseFisheye() {
         "Cannot restore fisheye mode");
 }
 
+// A detached stereo job starts from an ordinary tracking frame. Once the
+// worker has triangulated it, its original timestamp must appear in the map.
+void CheckDeferredMapping() {
+    sl::Options options;
+    options.input_mode = sl::InputMode::kStereoInertial;
+    options.allow_stationary_initialization = true;
+    options.export_features = true;
+    options.mapping.enabled = true;
+    options.mapping.asynchronous = false;
+    sl::Session session(MakeRig(), options);
+    const StereoInput input;
+    // Hide the same half of the scene in both eyes during bootstrap (8 px disparity).
+    StereoInput masked = input;
+    for (int row = 0; row < 240; ++row) {
+        std::fill_n(masked.left.begin() + row * 320 + 160, 160, 0);
+        std::fill_n(masked.right.begin() + row * 320 + 152, 168, 0);
+    }
+    bool checked_landmarks = false;
+    std::int64_t next_imu = 0;
+    std::optional<std::int64_t> initialized;
+    constexpr auto kFrameNs = 50'000'000LL;
+    constexpr auto kRevealDelayNs = 500'000'000LL;
+    // Include the 3 s sensor-time keyframe trigger and a full bridge interval.
+    constexpr auto kObservationNs = 4'500'000'000LL;
+    for (int frame = 0; frame < 180; ++frame) {
+        const auto stamp = frame * kFrameNs;
+        while (next_imu <= stamp) {
+            sl::InertialSample sample;
+            sample.timestamp_ns = next_imu;
+            sample.acceleration_m_s2[2] = 9.81F;
+            session.SubmitImu(sample);
+            next_imu += 5'000'000;
+        }
+        const bool revealed = initialized && stamp - *initialized >= kRevealDelayNs;
+        // The first image after adoption must already track the newly visible area.
+        // A later synchronous refresh could otherwise hide a rejected set of new IDs.
+        const auto previous = session.GetTrajectory(1);
+        const auto result = session.Process((revealed ? input : masked).GetImages(stamp));
+        Require(result.map_error.empty(), "Map submission failed");
+        if (!checked_landmarks && revealed && !previous.empty() &&
+            previous.back().timestamp_ns >= *initialized + kRevealDelayNs) {
+            const auto features = session.GetFeatures(0);
+            Require(result.imu_fusion_active &&
+                    std::any_of(features.begin(), features.end(),
+                        [](const auto& point) { return point.pixel[0] > 200; }),
+                "New stereo landmarks did not reach live tracking");
+            checked_landmarks = true;
+        }
+        if (result.imu_fusion_active && !initialized)
+            initialized = stamp;
+        if (initialized && stamp - *initialized >= kObservationNs)
+            break;
+        // Let the real worker finish before its eight-frame bridge expires.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    const auto poses = session.GetTrajectory();
+    Require(checked_landmarks, "No keyframe adopted after revealing the scene");
+    Require(initialized && !poses.empty() &&
+            poses.back().timestamp_ns > *initialized + kObservationNs / 2,
+        "Post-initialization stereo keyframes never reached the global map");
+}
+
 void CheckKeyframeWorker(bool allow_background, bool expect_worker) {
     sl::Options options;
     options.input_mode = sl::InputMode::kStereoInertial;
@@ -607,7 +688,10 @@ void CheckKeyframeWorker(bool allow_background, bool expect_worker) {
     for (int epoch = 0; epoch < (expect_worker ? 2 : 1); ++epoch) {
         bool outstanding = false, saw_adoption = false, saw_sync_keyframe = false;
         std::int64_t next_imu_ns = 0;
-        for (int frame = 0; frame < 140 + 3 * SPACEMIT_VSLAM_KEYFRAME_INTERVAL; ++frame) {
+        // A stationary sequence needs two 3 s refresh intervals after bootstrap.
+        // The frame-count stride does not bound this sensor-time policy.
+        constexpr int kFrameLimit = 240;
+        for (int frame = 0; frame < kFrameLimit; ++frame) {
             const auto stamp = frame * 50'000'000LL;
             while (next_imu_ns <= stamp) {
                 sl::InertialSample sample;
@@ -682,6 +766,120 @@ void CheckKeyframeWorker(bool allow_background, bool expect_worker) {
                 "Keyframe reset retained the old pose epoch");
         }
     }
+}
+
+// Feed the synthetic 20 Hz sensor at its capture rate. Otherwise all eight seconds
+// of samples can arrive before the K3 initialization worker finishes its first solve.
+template <class ImuFeeder>
+std::int64_t InitializeForOcclusion(
+    sl::Session& session, const StereoInput& input, const ImuFeeder& imu_to) {
+    constexpr auto kFramePeriod = std::chrono::milliseconds(50);
+    constexpr auto kFrameNs = std::chrono::duration_cast<std::chrono::nanoseconds>(kFramePeriod);
+    constexpr int kInitializationFrames = 160;
+    std::int64_t stamp = 0;
+    for (int frame = 0; frame < kInitializationFrames; ++frame) {
+        const auto next = std::chrono::steady_clock::now() + kFramePeriod;
+        imu_to(stamp);
+        const auto result = session.Process(input.GetImages(stamp));
+        stamp += kFrameNs.count();
+        if (result.imu_fusion_active && result.image_pose.tracking_from_body)
+            return stamp;
+        std::this_thread::sleep_until(next);
+    }
+    throw std::runtime_error("Synthetic stationary VIO did not initialize before the occlusion");
+}
+
+void CheckRecoverBeforeReset() {
+    sl::Options options;
+    options.input_mode = sl::InputMode::kStereoInertial;
+    options.allow_stationary_initialization = true;
+    options.export_quality = true;
+    sl::Session session(MakeRig(), options);
+    session.ConfigureRobotFrame({});
+    const StereoInput input;
+    const StereoInput scene(54321);
+    StereoInput blank;
+    std::fill(blank.left.begin(), blank.left.end(), 0);
+    std::fill(blank.right.begin(), blank.right.end(), 0);
+    std::int64_t next_imu_ns = 0;
+    auto imu_to = [&](std::int64_t stamp) {
+        while (next_imu_ns <= stamp) {
+            sl::InertialSample sample;
+            sample.timestamp_ns = next_imu_ns;
+            sample.acceleration_m_s2[2] = 9.81F;
+            session.SubmitImu(sample);
+            next_imu_ns += 5000000;
+        }
+    };
+    auto stamp = InitializeForOcclusion(session, input, imu_to);
+    const auto before = session.GetRobotState();
+    // Complete occlusion: the frontend throws on every frame for longer than the
+    // one-second bridge deadline. Recovery before reset is on by default, so the
+    // session must schedule forced keyframes instead of rebuilding the world
+    // frame on the first deadline: a pending forced keyframe has to reach the
+    // frontend.
+    const auto loss_start = stamp;
+    for (; stamp < loss_start + 2'000'000'000LL; stamp += 50000000LL) {
+        imu_to(stamp);
+        session.Process(blank.GetImages(stamp));
+        Require(session.GetStatus().local_reset_id == before.local_reset_id,
+            "Bridge recovery reset the world frame while it still had attempts");
+    }
+    // The occlusion ends inside the recovery window. The stale reference chain
+    // cannot track this new scene, so the forced keyframe must be re-acquired
+    // from the current stereo pair and resume fusion in the same epoch.
+    bool recovered = false;
+    for (int frame = 0; frame < 20 && !recovered; ++frame, stamp += 50000000LL) {
+        imu_to(stamp);
+        const auto result = session.Process(scene.GetImages(stamp));
+        recovered = result.imu_fusion_active && result.image_pose.tracking_from_body.has_value();
+    }
+    Require(recovered, "Forced keyframe did not restore fusion after the occlusion");
+    const auto after = session.GetStatus();
+    Require(after.local_reset_id == before.local_reset_id &&
+            after.local_tracking == sl::LocalTrackingStatus::kVisualInertial,
+        "Recovered tracking changed the world frame");
+}
+
+void CheckRecoverDisabled() {
+    sl::Options options;
+    options.input_mode = sl::InputMode::kStereoInertial;
+    options.allow_stationary_initialization = true;
+    sl::Session session(MakeRig(), options);
+    const StereoInput input;
+    StereoInput blank;
+    std::fill(blank.left.begin(), blank.left.end(), 0);
+    std::fill(blank.right.begin(), blank.right.end(), 0);
+    std::int64_t next_imu_ns = 0;
+    auto imu_to = [&](std::int64_t stamp) {
+        while (next_imu_ns <= stamp) {
+            sl::InertialSample sample;
+            sample.timestamp_ns = next_imu_ns;
+            sample.acceleration_m_s2[2] = 9.81F;
+            session.SubmitImu(sample);
+            next_imu_ns += 5000000;
+        }
+    };
+    auto stamp = InitializeForOcclusion(session, input, imu_to);
+    const auto before = session.GetStatus();
+    // With VIO_RECOVER_BEFORE_RESET=0 the bridge deadline rebuilds the epoch on
+    // the first timeout instead of scheduling recovery keyframes.
+    const auto loss_start = stamp;
+    bool rebuilt = false;
+    for (; stamp < loss_start + 1'500'000'000LL; stamp += 50000000LL) {
+        imu_to(stamp);
+        session.Process(blank.GetImages(stamp));
+        const auto status = session.GetStatus();
+        if (status.local_reset_id == before.local_reset_id + 1) {
+            rebuilt = true;
+            Require(status.local_reason == sl::LocalTrackingReason::kTrackingTimeout,
+                "VIO_RECOVER_BEFORE_RESET=0 reset for a different reason");
+            break;
+        }
+        Require(status.local_reset_id == before.local_reset_id && !rebuilt,
+            "VIO_RECOVER_BEFORE_RESET=0 reset more than once");
+    }
+    Require(rebuilt, "VIO_RECOVER_BEFORE_RESET=0 must rebuild the epoch at the bridge deadline");
 }
 
 void CheckLineDetectionWorker() {
@@ -813,10 +1011,10 @@ void CheckMappingIsNotPublishedLocalization() {
     Require(!session.GetStatus().global_reference_valid, "Reset retained a global reference");
 }
 
-void CheckMapRoundTrip() {
+void CheckTrajectoryWithoutModels() {
     namespace fs = std::filesystem;
     const auto path = fs::current_path() /
-        ("sdk-map-round-trip-" +
+        ("sdk-trajectory-" +
             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 
     struct Cleanup {
@@ -824,8 +1022,8 @@ void CheckMapRoundTrip() {
 
         ~Cleanup() {
             std::error_code ignored;
-            fs::remove(path / "map.yaml", ignored);
-            fs::remove(path / ".pending.yaml", ignored);
+            fs::remove(path / "map.bin", ignored);
+            fs::remove(path / ".pending.bin", ignored);
             fs::remove(path, ignored);
         }
     } cleanup{path};
@@ -833,7 +1031,7 @@ void CheckMapRoundTrip() {
     sl::Options options;
     options.mapping.enabled = true;
     options.mapping.asynchronous = false;
-    sl::Session mapping(MakeRig(), options);
+    sl::Session mapping(MakeRig(), options, sl::MapOutput::kTrajectoryOnly);
     const StereoInput input;
     for (int frame = 0; frame < 4; ++frame)
         mapping.Process(input.GetImages(frame * 100000000LL));
@@ -841,30 +1039,22 @@ void CheckMapRoundTrip() {
     const auto save_id = mapping.SaveMap(
         {path.string()}, [&](sl::SaveOutcome result) { saved.set_value(std::move(result)); });
     const auto map = saved.get_future().get();
-    if (map.status != sl::OperationStatus::kSucceeded)
-        throw std::runtime_error("Map save failed: " + map.error);
-    Require(save_id == map.task && !map.map.revision.empty() && !map.trajectory.empty(),
-        "Save did not produce a versioned map and trajectory");
+    Require(save_id == map.task && map.status == sl::OperationStatus::kFailed &&
+            !fs::exists(path),
+        "A trajectory-only session published an unconfigured localization map");
+    Require(!mapping.FinalizeTrajectory().empty(), "No optimized keyframes after tracking");
+    const auto stats = mapping.GetMapStats();
+    Require(std::any_of(stats.metrics.begin(), stats.metrics.end(),
+                [](const auto& metric) {
+                    return metric.name == "mapping.optimization_count" && metric.value == 1;
+                }),
+        "Synchronous export did not finalize the graph before returning the map");
 
-    sl::Session localization(MakeRig());
-    localization.Process(input.GetImages(100000000LL));
-    const auto observation = localization.CaptureObservation(input.GetImages(100000000LL));
-    std::promise<sl::LocalizationOutcome> fixed;
-    const auto query_id = localization.Relocalize({map.map, observation, {}, {}},
-        [&](sl::LocalizationOutcome result) { fixed.set_value(std::move(result)); });
-    const auto result = fixed.get_future().get();
-    if (result.status != sl::OperationStatus::kSucceeded)
-        throw std::runtime_error("Saved-map search failed: " + result.error);
-    Require(query_id == result.task && result.source_timestamp_ns == 100000000LL &&
-            result.session_id == localization.GetStatus().session_id &&
-            result.local_reset_id == localization.GetStatus().local_reset_id &&
-            result.map_from_body && result.map_from_tracking,
-        "Search did not return geometry in the observation's tracking reference");
     sl::Session reset_session(MakeRig());
     const auto stale_observation = reset_session.CaptureObservation(input.GetImages(0));
     reset_session.Reset();
     std::promise<sl::LocalizationOutcome> stale;
-    reset_session.Relocalize({map.map, stale_observation, {}, {}},
+    reset_session.Relocalize({{path.string(), ""}, stale_observation, {}, {}},
         [&](sl::LocalizationOutcome result) { stale.set_value(std::move(result)); });
     const auto rejected = stale.get_future().get();
     Require(rejected.status == sl::OperationStatus::kStaleObservation &&
@@ -906,6 +1096,28 @@ int main(int argc, char** argv) {
             CheckSparseFisheye();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--deferred-mapping") {
+            CheckDeferredMapping();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--recover-before-reset") {
+            // The recovery knobs are process-wide (read once), so the mode runs
+            // in its own process instead of toggling them inside the session.
+            // Recovery before reset is on by default, so run under the defaults.
+            Require(unsetenv("VIO_RECOVER_BEFORE_RESET") == 0 &&
+                    unsetenv("VIO_RECAPTURE_KEYFRAME") == 0,
+                "Cannot clear bridge recovery overrides");
+            CheckRecoverBeforeReset();
+            std::cout << "bridge recovery keeps the world frame PASS\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--recover-disabled") {
+            Require(setenv("VIO_RECOVER_BEFORE_RESET", "0", 1) == 0,
+                "Cannot disable bridge recovery switch");
+            CheckRecoverDisabled();
+            std::cout << "bridge recovery switch restores the immediate reset PASS\n";
+            return 0;
+        }
         CheckSessionQueries();
         CheckConcurrentSessions();
         CheckStereoState();
@@ -932,7 +1144,7 @@ int main(int argc, char** argv) {
             "Cannot restore keyframe worker setting");
         CheckLineDetectionWorker();
         CheckMappingIsNotPublishedLocalization();
-        CheckMapRoundTrip();
+        CheckTrajectoryWithoutModels();
         std::cout << "SDK state availability, failure, IMU, reset and move contracts PASS\n";
         return 0;
     } catch (const std::exception& error) {

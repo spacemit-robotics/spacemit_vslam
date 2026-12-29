@@ -104,6 +104,70 @@ bool OnlineEstimator::PredictBodyMotion(TimeNs time, const std::vector<ImuSample
 }
 
 namespace {
+// Guards for the weak-support retry. Below the 12-observation floor the current
+// state is only weakly constrained, so a solve is accepted only when it stays
+// close to the IMU-propagated seed and still explains the observations.
+// Rejecting keeps the previous behaviour: the frame fails and the caller falls
+// back to the visual-only pose.
+struct WeakSupportLimits {
+    double position_m = 0.05;
+    double rotation_rad = 2.0 * 3.14159265358979323846 / 180.0;
+    double velocity_m_s = 0.10;
+    double gyro_bias = 0.05;
+    double accel_bias = 0.5;
+    double residual_px = 2.0;
+};
+
+bool WeakSupportAccepted(const WindowProblem& problem, const InertialState& seed,
+    const WindowResult& optimization, const WeakSupportLimits& limits) {
+    if (optimization.accepted_steps == 0)
+        return false;
+    const auto& state = problem.states.back();
+    if (!state.position.allFinite() || !state.velocity.allFinite() ||
+        !state.world_from_body.coeffs().allFinite())
+        return false;
+    if ((state.position - seed.position).norm() > limits.position_m)
+        return false;
+    if (state.world_from_body.angularDistance(seed.world_from_body) > limits.rotation_rad)
+        return false;
+    if ((state.velocity - seed.velocity).norm() > limits.velocity_m_s)
+        return false;
+    if ((state.gyro_bias - seed.gyro_bias).norm() > limits.gyro_bias ||
+        (state.accel_bias - seed.accel_bias).norm() > limits.accel_bias)
+        return false;
+    std::vector<double> residuals;
+    const std::size_t last = problem.states.size() - 1;
+    for (const auto& observation : problem.observations) {
+        if (observation.state != last)
+            continue;
+        if (observation.camera >= problem.cameras.size() ||
+            observation.point >= problem.points.size())
+            return false;
+        const auto& camera = problem.cameras[observation.camera];
+        try {
+            const auto factor = Reproject(state, problem.points[observation.point],
+                observation.pixel, camera.intrinsics, camera.extrinsics, observation.sigma);
+            residuals.push_back(factor.residual.norm() * observation.sigma);
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+    }
+    if (residuals.empty())
+        return false;
+    std::sort(residuals.begin(), residuals.end());
+    return residuals[residuals.size() / 2] <= limits.residual_px;
+}
+
+// Enabled by default: a tracked frame below the 12-observation floor is solved
+// with the reduced floor and the weak-support guards; VIO_WEAK_SUPPORT=0
+// restores the hard rejection. Read per call so tests and field runs can flip
+// it; the branch only runs when a frame already failed the floor, so this is
+// not a hot path.
+bool WeakSupportEnabled() {
+    const char* value = std::getenv("VIO_WEAK_SUPPORT");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
 // Preserve the original admission order when every initialization view already
 // has enough budgeted tracks. Otherwise reserve support across the whole window
 // before filling the remaining slots with persistent/recent landmarks.
@@ -962,6 +1026,7 @@ OnlineResult OnlineEstimator::Advance(
             result.line_constraints = transient.line_observations.size();
             result.window_lines = window_.lines.size();
             result.monocular_constraints = transient.observations.size();
+            bool weak_support = false;
             if (result.monocular_constraints < 12) {
                 // Upstream the estimator collapses every failure into one status reason, so a
                 // frame that simply cannot support the map looks identical to an IMU problem.
@@ -974,10 +1039,29 @@ OnlineResult OnlineEstimator::Advance(
                         transient.observations.size(), frame.tracks.size(), point_ids_.size(),
                         result.rejected_projection_observations, window_.states.size(),
                         static_cast<int>(frame.keyframe));
-                throw MapSupportFailure("insufficient map support for tracked frame");
+                // A tracked frame that cannot reach the 12-observation floor still
+                // carries the IMU edge and a few visual factors. Solve it with the
+                // reduced floor and the weak-support guards instead of dropping the
+                // update; dropping is what accumulates into the 3 s VO fallback and
+                // the world-frame reset. Enabled by default; VIO_WEAK_SUPPORT=0
+                // restores the hard rejection.
+                if (!WeakSupportEnabled() || result.monocular_constraints < 4)
+                    throw MapSupportFailure("insufficient map support for tracked frame");
+                weak_support = true;
             }
             const auto begin = Clock::now();
-            result.optimization = OptimizeCurrentState(&transient, options_.solver);
+            const InertialState weak_seed = transient.states.back();
+            const std::size_t observation_floor =
+                weak_support ? result.monocular_constraints : std::size_t{12};
+            result.optimization =
+                OptimizeCurrentState(&transient, options_.solver, observation_floor);
+            if (weak_support &&
+                !WeakSupportAccepted(
+                    transient, weak_seed, result.optimization, WeakSupportLimits{})) {
+                result.weak_support_rejected = true;
+                throw MapSupportFailure("insufficient map support for tracked frame");
+            }
+            result.weak_support_update = weak_support;
             if (!result.optimization.converged && result.optimization.accepted_steps == 0 &&
                 !transient.line_observations.empty()) {
                 result.line_factors_dropped_on_retry = transient.line_observations.size();
@@ -999,9 +1083,10 @@ OnlineResult OnlineEstimator::Advance(
             result.full_window_optimization = false;
             result.window_states = window_.states.size();
             result.window_points = window_.points.size();
-            result.diagnostic = result.optimization.converged
-                ? "tracked_visual_inertial_update"
-                : "tracked_visual_inertial_update_not_converged";
+            result.diagnostic = weak_support
+                ? "tracked_weak_support_update"
+                : (result.optimization.converged ? "tracked_visual_inertial_update"
+                                                : "tracked_visual_inertial_update_not_converged");
             return result;
         }
         window_.states.push_back(state);

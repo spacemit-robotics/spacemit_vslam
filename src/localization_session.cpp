@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <string_view>
 #include <iterator>
 #include <future>
@@ -42,6 +43,61 @@ namespace {
 constexpr std::int64_t kStereoToleranceNs = 1'000'000;
 constexpr std::size_t kMaximumImuSamples = 200'000;
 constexpr std::int64_t kMaximumInertialOnlyNs = 1'000'000'000;
+
+// Before rebuilding the world frame on a tracking timeout, try to
+// restore map support with forced keyframes. Enabled by default;
+// VIO_RECOVER_BEFORE_RESET=0 restores the immediate reset.
+bool RecoverBeforeResetEnabled() {
+    static const bool value = [] {
+        const char* text = std::getenv("VIO_RECOVER_BEFORE_RESET");
+        return !(text && text[0] == '0' && text[1] == '\0');
+    }();
+    return value;
+}
+
+// Bounded recovery: attempts are spaced by the bridge window (a forced keyframe
+// needs the frames that follow it to show any restored support) and the whole
+// recovery shares one deadline.
+constexpr int kMaximumRecoveryAttempts = 3;
+constexpr std::int64_t kMaximumRecoveryNs = 10'000'000'000;
+
+// A visual outage that the frontend can still ride out: the session holds the
+// pose on IMU integration and keeps the world frame instead of rebuilding it.
+// The default keeps the historical 1 s deadline; the switch is the A/B knob for
+// the recovery window (VIO_MAX_INERTIAL_ONLY_MS, 1000..10000).
+std::int64_t MaximumInertialOnlyNs() {
+    static const std::int64_t value = [] {
+        const char* text = std::getenv("VIO_MAX_INERTIAL_ONLY_MS");
+        if (!text || !*text)
+            return kMaximumInertialOnlyNs;
+        char* end = nullptr;
+        const long parsed = std::strtol(text, &end, 10);
+        if (!end || *end || parsed < 1000 || parsed > 10000)
+            return kMaximumInertialOnlyNs;
+        return static_cast<std::int64_t>(parsed) * 1'000'000;
+    }();
+    return value;
+}
+
+const char* TrackingReasonName(LocalTrackingReason reason) {
+    switch (reason) {
+        case LocalTrackingReason::kAwaitingObservation:
+            return "awaiting_observation";
+        case LocalTrackingReason::kNone:
+            return "none";
+        case LocalTrackingReason::kMissingInertialCoverage:
+            return "missing_inertial_coverage";
+        case LocalTrackingReason::kVisualTrackingFailed:
+            return "visual_tracking_failed";
+        case LocalTrackingReason::kInertialEstimationFailed:
+            return "inertial_estimation_failed";
+        case LocalTrackingReason::kProcessingFailed:
+            return "processing_failed";
+        case LocalTrackingReason::kTrackingTimeout:
+            return "tracking_timeout";
+    }
+    return "unknown";
+}
 
 std::uint64_t AllocateSessionId() {
     static std::atomic<std::uint64_t> next_id{1};
@@ -182,6 +238,38 @@ vio::StereoCalibration GetStereoCalibration(const std::array<Camera, 2>& cameras
     }
     return result;
 }
+
+// The descriptor model and its PnP solver must share projection, independently of LK settings.
+struct LocalizationGeometry {
+    static std::array<Camera, 2> SensorCameras(std::array<Camera, 2> cameras) {
+        if (cameras[0].fisheye && cameras[1].fisheye) {
+            for (auto& camera : cameras) {
+                camera.fisheye_x.release();
+                camera.fisheye_y.release();
+            }
+        }
+        return cameras;
+    }
+
+    explicit LocalizationGeometry(const std::array<Camera, 2>& source)
+        : cameras(SensorCameras(source)), rectifier(GetStereoCalibration(cameras), true) {
+        calibration = {cameras[0].size, rectifier.camera_, cameras[0].rig_from_camera};
+        calibration.rig_from_camera.linear() *= rectifier.rectified_from_left_.transpose();
+        const auto& k = calibration.intrinsics;
+        camera_k = (cv::Mat_<double>(3, 3) << k.fx, 0, k.cx, 0, k.fy, k.cy, 0, 0, 1);
+    }
+
+    cv::Mat RectifyLeft(const cv::Mat& raw) const {
+        cv::Mat image;
+        rectifier.RectifyLeft(cameras[0].PrepareImage(raw), &image);
+        return image;
+    }
+
+    std::array<Camera, 2> cameras;
+    vio::StereoRectifier rectifier;
+    MapCalibration calibration;
+    cv::Mat camera_k;
+};
 
 // These thread pools are process-wide. Another session or an old backend may already
 // be processing frames when a session is created or reset.
@@ -333,6 +421,25 @@ double GetElapsedMs(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
         .count();
 }
+
+// Opt-in CPU-time attribution (SPACEMIT_VSLAM_PROFILE=cpu). CLOCK_PROCESS_CPUTIME_ID sums
+// every thread's CPU, so a stage delta includes the OpenCV pool and async workers that ran
+// during that wall interval; a wall timer alone cannot show how many cores a stage needs.
+bool IsCpuProfileEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("SPACEMIT_VSLAM_PROFILE");
+        return value != nullptr && std::string_view(value) == "cpu";
+    }();
+    return enabled;
+}
+
+std::int64_t GetProcessCpuNs() {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0)
+        return 0;
+    return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL +
+        static_cast<std::int64_t>(ts.tv_nsec);
+}
 }  // namespace
 
 bool PlaceOptions::IsEnabled() const {
@@ -368,8 +475,9 @@ std::int64_t ObservationSnapshot::GetTimestampNs() const noexcept {
 }
 
 struct Session::Impl {
-    Impl(const RigCalibration& rig, const Options& settings)
+    Impl(const RigCalibration& rig, const Options& settings, MapOutput output)
         : options_(settings),
+        map_output_(output),
         cameras_(LoadCameras(rig, settings)),
         calibration_(GetStereoCalibration(cameras_)) {
         if (!rig.inertial_sensors.empty()) {
@@ -472,12 +580,13 @@ struct Session::Impl {
         const char* keyframes = std::getenv("VIO_ASYNC_KEYFRAMES");
         if (keyframes && std::string_view(keyframes) != "0" && std::string_view(keyframes) != "1")
             throw std::invalid_argument("VIO_ASYNC_KEYFRAMES must be unset, 0 or 1");
-        async_keyframes_ =
-            IsImuEnabled() && options_.asynchronous_processing && options_.asynchronous_keyframes;
+        async_keyframes_ = IsImuEnabled() && options_.keyframe_scheduling &&
+            options_.asynchronous_processing && options_.asynchronous_keyframes;
         if (keyframes)
             async_keyframes_ = async_keyframes_ && std::string_view(keyframes) == "1";
 #endif
-        ResolveModels();
+        if (map_output_ == MapOutput::kSnapshot || !options_.mapping.learned_feature_manifest.empty())
+            ResolveModels();
         RebuildTrackingState();
         const char* async = std::getenv("VIO_SDK_ASYNC_INITIALIZATION");
         async_bootstrap_ = IsImuEnabled() && options_.asynchronous_processing &&
@@ -498,8 +607,7 @@ struct Session::Impl {
 
     // Model artifacts are part of the deployment, not the call site: an explicit
     // Options value wins, then the documented environment variable, then the model
-    // directory. Missing artifacts leave the corresponding stage disabled so a plain
-    // build keeps working with hand-crafted descriptors.
+    // directory. Tracking and pose-graph optimization require neither model.
     void ResolveModels() {
         const auto environment = [](const char* name) {
             const char* value = std::getenv(name);
@@ -565,6 +673,48 @@ struct Session::Impl {
         return place_;
     }
 
+    std::shared_ptr<const LocalizationGeometry> GetMapGeometry() {
+        std::call_once(geometry_init_, [this] {
+            geometry_ = std::make_shared<LocalizationGeometry>(cameras_);
+        });
+        return geometry_;
+    }
+
+    // Bind each worker to its own adapter. The live graph and frozen trajectory share the
+    // same keyframe extraction, differing only in the pose frame used to publish the view.
+    auto MakeViewBuilder(const Eigen::Isometry3d& parent_from_rig) {
+        const auto encoder = EnsurePlace();
+        if (!encoder || learned_manifest_.empty())
+            throw std::invalid_argument("Map building requires both CosPlace and ALIKED");
+        std::shared_ptr<vio::AlikedAdapter> adapter =
+            vio::AlikedAdapter::FromManifest(learned_manifest_);
+        const auto geometry = GetMapGeometry();
+        const Eigen::Isometry3d parent_from_camera =
+            parent_from_rig * geometry->calibration.rig_from_camera;
+        return [geometry, encoder, adapter, parent_from_camera](std::int64_t stamp,
+            const cv::Mat& raw_left, const cv::Mat& raw_right) {
+            const auto left = geometry->RectifyLeft(raw_left);
+            cv::Mat right;
+            geometry->rectifier.RectifyRight(geometry->cameras[1].PrepareImage(raw_right), &right);
+            const auto& camera = geometry->calibration.intrinsics;
+            const auto features =
+                adapter->Extract(stamp, left, right, geometry->camera_k, camera.baseline_m);
+            vio::GlobalLocalizationView view;
+            view.timestamp_ns = stamp;
+            view.map_from_camera = parent_from_camera;
+            view.learned_profile = features.profile;
+            ProjectLearnedLandmarks(features, camera, features.features.size(),
+                view.learned_points, view.learned_descriptors);
+            if (view.learned_points.size() >= vio::kMinMapLandmarks) {
+                std::string error;
+                view.embedding = encoder->Encode(raw_left, &error);
+                if (view.embedding.size() != PlaceEncoder::GetDimension())
+                    throw std::runtime_error("CosPlace encoding failed: " + error);
+            }
+            return view;
+        };
+    }
+
     void RebuildTrackingState() {
         // Use the native point-line frontend configuration, including its
         // transactional updates on geometric tracking failures.
@@ -607,6 +757,23 @@ struct Session::Impl {
         }();
         keyframes.min_tracks = kKeyframeMinTracks;
         keyframes.low_match_trigger = true;
+        // Keyframe displacement threshold (px, 5..200, default 20). During a fast
+        // hand-held rotation the mean anchor displacement reaches 20 px every ~3
+        // frames, so a third of the frames run detection plus the stereo sweep and
+        // the 2-core budget saturates (live profile: kf 35%, frontend 22 ms median).
+        // Raising it spreads keyframes over more frames; the trajectory stays gated
+        // by the survivor-ratio and sensor-time ceilings.
+        static const double keyframe_max_displacement_px = [] {
+            const char* text = std::getenv("SPACEMIT_VSLAM_KEYFRAME_DISPLACEMENT_PX");
+            if (!text || !*text)
+                return 20.0;
+            char* end = nullptr;
+            const double parsed = std::strtod(text, &end);
+            if (!end || *end || !(parsed >= 5.0) || parsed > 200.0)
+                return 20.0;
+            return parsed;
+        }();
+        keyframes.max_displacement_px = keyframe_max_displacement_px;
         // The pending ordinary-frame IMU history now legitimately spans one
         // keyframe period; leave slack for a keyframe deferred by a busy map.
         constexpr std::int64_t kMaxPendingKeyframeIntervalNs = 5'000'000'000LL;
@@ -705,7 +872,6 @@ struct Session::Impl {
         std::unique_ptr<vio::GlobalBackend> next_mapper;
         if (options_.mapping.enabled) {
             vio::GlobalBackendOptions settings;
-            settings.retain_localization_snapshot = true;
             // A synchronous submit drains the worker inside Submit(), which puts the whole
             // keyframe job (candidate search, patch matching, PnP and any PGO) on the
             // tracking thread. Offline replays keep that on purpose; a live session that
@@ -715,27 +881,17 @@ struct Session::Impl {
                 settings.max_keyframes =
                     std::min<std::size_t>(vio::GlobalBackendOptions::kMaxKeyframeLimit,
                         options_.mapping.retained_keyframes);
-            if (!learned_manifest_.empty()) {
-                // A reset constructs the next backend before the old worker drains.
-                // Each backend owns its adapter through this callback until the worker joins.
-                std::shared_ptr<vio::AlikedAdapter> adapter =
-                    vio::AlikedAdapter::FromManifest(learned_manifest_);
-                cv::Mat camera_k = (cv::Mat_<double>(3, 3) << left.intrinsics.fx, 0,
-                    left.intrinsics.cx, 0, left.intrinsics.fy, left.intrinsics.cy, 0, 0, 1);
-                const double baseline = left.intrinsics.baseline_m;
-                settings.learned_features = [adapter, camera_k, baseline](const cv::Mat& left_image,
-                                                const cv::Mat& right_image) {
-                    // The stamp only exists so a mismatched reply can be rejected; the
-                    // mapping side consumes landmarks, not a timeline.
-                    return adapter->Extract(0, left_image, right_image, camera_k, baseline);
-                };
-            }
-            if (auto encoder = EnsurePlace()) {
-                // Mapping and retrieval share one model. Encode serializes input buffer reuse.
-                settings.place_embedding = [encoder](const cv::Mat& left_image) {
-                    return encoder->Encode(left_image);
-                };
-            }
+            if (map_output_ == MapOutput::kTrajectoryOnly && options_.mapping.loop_verify_learned &&
+                !options_.mapping.learned_feature_manifest.empty()) {
+                settings.build_view = MakeViewBuilder(native_body_from_rig_);
+                const auto& calibration = GetMapGeometry()->calibration;
+                settings.aliked_camera = std::make_shared<vio::WindowCamera>(vio::WindowCamera{
+                    calibration.intrinsics, GetCameraExtrinsics(
+                        native_body_from_rig_ * calibration.rig_from_camera)});
+                settings.max_keyframes = vio::GlobalBackendOptions::kMaxKeyframeLimit;
+            } else if (map_output_ == MapOutput::kSnapshot && !learned_manifest_.empty() &&
+                resolved_place_.IsEnabled())
+                settings.build_view = MakeViewBuilder(native_body_from_rig_);
             if (options_.mapping.pending_update_limit)
                 settings.queue_capacity =
                     std::min<std::size_t>(8, options_.mapping.pending_update_limit);
@@ -751,6 +907,9 @@ struct Session::Impl {
         camera_stamps_ = {};
         tracking_health_ = {};
         force_keyframe_pending_ = false;
+        recovery_attempts_ = 0;
+        recovery_start_.reset();
+        recovery_deadline_.reset();
         last_track_stamp_ = 0;
         latest_tracking_from_rig_.reset();
         last_output_pose_.reset();
@@ -761,6 +920,8 @@ struct Session::Impl {
         bootstrap_backup_.reset();
         bootstrap_endpoint_.reset();
         pending_keyframe_.reset();
+        visual_to_world_.reset();
+        vo_fallback_since_.reset();
     }
 
     // ROS supplies real IMU samples causally through the image timestamp.
@@ -853,10 +1014,10 @@ struct Session::Impl {
     vio::OnlineResult ProcessAsyncKeyframe(vio::OnlineFrame& frame,
         const vio::StereoFrontendResult& visual, const vio::ImuSample& endpoint,
         const cv::Mat& left, const cv::Mat& right, TrackingResult& output, bool& submitted,
-        bool& adopted) {
+        bool& adopted, std::unique_ptr<vio::StereoKeyframePreparation>& preparation) {
         // Before dispatch, check whether even the union of the stereo and
         // foreground tracks can support a solve against the live map. Never
-        // race a pending snapshot or bypass the mapper_'s submission path.
+        // race a pending snapshot or bypass the mapper's submission path.
         static const bool kSerialWeakMap = [] {
             const char* value = std::getenv("VIO_SERIAL_WEAK_MAP");
             return value && std::string_view(value) == "1";
@@ -884,6 +1045,51 @@ struct Session::Impl {
         const bool retry_after_candidate =
             kSerialWeakMap && !mapper_ && pending_keyframe_.has_value() && frame.keyframe;
         const auto stereo_count = frame.tracks.size();
+        // A detached stereo task means the keyframe was decided on the previous
+        // frontend call without running its stereo stage there; Finish() is the
+        // expensive half and belongs on the worker with the estimator snapshot.
+        if (preparation && !pending_keyframe_) {
+            PendingKeyframe pending;
+            pending.endpoint = endpoint;
+            pending.prepared_stereo = true;
+            if (mapper_) {
+                pending.mapping_frame = frame;
+                pending.left = left.clone();
+                pending.right = right.clone();
+            }
+            auto snapshot = std::make_shared<vio::OnlineEstimator>(*estimator_);
+            auto task = std::shared_ptr<vio::StereoKeyframePreparation>(std::move(preparation));
+            initialization_worker_->Submit(worker_epoch_, [snapshot, task, frame] {
+                vio::InitializationCompletion completion;
+                completion.timestamp_ns = frame.time_ns;
+                completion.prepared_stereo = true;
+                try {
+                    completion.frontend =
+                        std::make_unique<vio::FrontendFrameCompletion>(task->Finish());
+                    auto stereo_frame = frame;
+                    stereo_frame.keyframe = true;
+                    stereo_frame.tracks = completion.frontend->result.tracks;
+                    stereo_frame.lines = completion.frontend->result.lines;
+                    completion.result =
+                        std::make_unique<vio::OnlineResult>(snapshot->Process(stereo_frame));
+                    completion.estimator =
+                        std::make_unique<vio::OnlineEstimator>(std::move(*snapshot));
+                } catch (...) {
+                    completion.error = std::current_exception();
+                }
+                return completion;
+            });
+            pending_keyframe_.emplace(std::move(pending));
+            ++async_keyframe_counters_.submitted;
+            ++async_keyframe_counters_.prepared;
+            submitted = true;
+        } else if (preparation) {
+            // A detached task that could not be submitted must not keep the
+            // frontend's preparation slot occupied: PrepareFrame refuses to run
+            // while a task is pending.
+            frontend_->CancelPreparation();
+            preparation.reset();
+        }
         if (!pending_keyframe_ && frame.keyframe) {
             PendingKeyframe pending;
             pending.endpoint = endpoint;
@@ -901,6 +1107,7 @@ struct Session::Impl {
                 return completion;
             });
             pending_keyframe_.emplace(std::move(pending));
+            ++async_keyframe_counters_.submitted;
             submitted = true;
         }
         frame.keyframe = false;
@@ -911,40 +1118,125 @@ struct Session::Impl {
             auto pending = std::move(*pending_keyframe_);
             pending_keyframe_.reset();
             const auto stamp = pending.endpoint.time_ns;
-            if (!finished->error && finished->epoch == worker_epoch_ &&
+            ++async_keyframe_counters_.completed;
+            const bool candidate_usable = !finished->error && finished->epoch == worker_epoch_ &&
                 finished->timestamp_ns == stamp && stamp < frame.time_ns && finished->estimator &&
                 finished->estimator->GetLastFrameTime() == stamp && finished->result &&
                 finished->result->initialized && finished->result->estimates.size() == 1 &&
-                finished->result->estimates.front().time_ns == stamp) {
+                finished->result->estimates.front().time_ns == stamp;
+            if (!candidate_usable) {
+                if (finished->error)
+                    ++async_keyframe_counters_.reject_error;
+                else if (finished->epoch != worker_epoch_)
+                    ++async_keyframe_counters_.reject_epoch;
+                else if (finished->timestamp_ns != stamp || !(stamp < frame.time_ns))
+                    ++async_keyframe_counters_.reject_stamp;
+                else if (!finished->estimator || finished->estimator->GetLastFrameTime() != stamp)
+                    ++async_keyframe_counters_.reject_last_frame;
+                else
+                    ++async_keyframe_counters_.reject_result;
+            }
+            if (candidate_usable) {
                 auto candidate_frame = frame;
                 candidate_frame.imu_from_previous.clear();
+                // The stereo task was finished on the worker, so the new depth and
+                // its feature IDs have to be replayed onto the live frontend at the
+                // current timestamp before the trial solve can use them.
+                std::unique_ptr<vio::StereoFrontend> bridged_frontend;
+                bool bridged = true;
+                if (finished->prepared_stereo) {
+                    bridged = false;
+                    if (finished->frontend) {
+                        bridged_frontend = std::make_unique<vio::StereoFrontend>(*frontend_);
+                        const auto bridge = bridged_frontend->AdoptPreparedKeyframe(
+                            *finished->frontend, finished->estimator->GetMapTrackIds());
+                        if (bridge.accepted &&
+                            bridge.current_left_pose.time_ns == candidate_frame.time_ns &&
+                            !bridge.current_tracks.empty()) {
+                            candidate_frame.keyframe = false;
+                            candidate_frame.tracks = bridge.current_tracks;
+                            candidate_frame.visual_body_pose =
+                                vio::CameraPoseToBody(bridge.current_left_pose, raw_left_);
+                            bridged = true;
+                        } else if (!bridge.accepted) {
+                            std::fprintf(stderr,
+                                "VIO_PREPARED_REJECT ts=%lld reason=%s queue_ms=%.1f task_ms=%.1f "
+                                "wait_ms=%.1f\n",
+                                static_cast<long long>(stamp), bridge.reason.c_str(),
+                                (finished->started_monotonic_ns - finished->queued_monotonic_ns) *
+                                    1e-6,
+                                (finished->completed_monotonic_ns -
+                                    finished->started_monotonic_ns) *
+                                    1e-6,
+                                (finished->completed_monotonic_ns - finished->queued_monotonic_ns) *
+                                    1e-6);
+                        }
+                    }
+                    if (!bridged) {
+                        frontend_->CancelPreparation();
+                        ++async_keyframe_counters_.reject_bridge;
+                        // The deferred keyframe never reached the map. Let the next
+                        // frame run one real synchronous stereo keyframe.
+                        force_keyframe_pending_ = true;
+                    }
+                }
                 vio::ImuSample end;
-                if (PrepareImuInterval(
+                if (bridged &&
+                    PrepareImuInterval(
                         pending.endpoint, frame.time_ns, end, candidate_frame.imu_from_previous)) {
                     vio::OnlineResult trial;
+                    bool threw = false;
                     try {
                         trial = finished->estimator->Process(candidate_frame);
                     } catch (const vio::EstimationFailure&) {
                         // Unsupported map or rejected IMU interval: try the unchanged live map.
+                        threw = true;
+                        ++async_keyframe_counters_.reject_trial_threw;
                     }
                     if (trial.initialized && !trial.full_window_optimization &&
                         trial.integrated_interval_ns == frame.time_ns - stamp &&
                         trial.estimates.size() == 1 &&
                         trial.estimates.front().time_ns == frame.time_ns) {
                         estimator_ = std::move(finished->estimator);
+                        if (bridged_frontend)
+                            frontend_ = std::move(bridged_frontend);
                         adopted = true;
+                        ++async_keyframe_counters_.adopted;
                         if (mapper_) {
                             try {
+                                // The foreground frame was deliberately marked non-keyframe
+                                // while depth was pending. Submit the accepted worker's stereo
+                                // observations with the original images and timestamp.
+                                if (finished->prepared_stereo) {
+                                    auto& stereo = finished->frontend->result;
+                                    pending.mapping_frame.keyframe = stereo.keyframe;
+                                    pending.mapping_frame.tracks = std::move(stereo.tracks);
+                                    pending.mapping_frame.lines = std::move(stereo.lines);
+                                }
                                 mapper_->Submit(pending.mapping_frame,
-                                    finished->result->estimates.front(), pending.left,
-                                    estimator_->GetGravity(), &pending.right);
+                                    finished->result->estimates.front(),
+                                    cameras_[0].PrepareImage(pending.left),
+                                    estimator_->GetGravity(), &pending.right, &pending.left);
                             } catch (const std::exception& error) {
                                 output.map_error = error.what();
                             }
                         }
                         return trial;
+                    } else if (!threw) {
+                        ++async_keyframe_counters_.reject_trial;
                     }
+                } else {
+                    ++async_keyframe_counters_.reject_prepare;
                 }
+            }
+            if (pending.prepared_stereo && !adopted) {
+                // The candidate was dropped (worker error, epoch reset, failed
+                // trial or rejected bridge). Release the frontend's preparation
+                // slot: otherwise every later PrepareFrame throws
+                // "stereo preparation already pending" and the stereo callback
+                // fails for the rest of the session.
+                frontend_->CancelPreparation();
+                force_keyframe_pending_ = true;
             }
         }
         // A completed but unusable candidate has now released its slot. If
@@ -1025,12 +1317,8 @@ struct Session::Impl {
     std::string map_archive_key_;
     std::shared_ptr<const MapArchive> map_archive_;
 
-    MapCalibration GetMapCalibration() const {
-        const auto& rectifier = frontend_->rectifier_;
-        Eigen::Isometry3d rig_from_camera = cameras_[0].rig_from_camera;
-        rig_from_camera.linear() *= rectifier.rectified_from_left_.transpose();
-        return {cameras_[0].size, rectifier.camera_, rig_from_camera};
-    }
+    std::once_flag geometry_init_;
+    std::shared_ptr<const LocalizationGeometry> geometry_;
 
     template <class Function>
     TaskId SubmitTask(Function work) {
@@ -1051,6 +1339,7 @@ struct Session::Impl {
     SessionStatus status_;
     std::unique_ptr<RobotFrame> robot_frame_;
     const Options options_;
+    const MapOutput map_output_;
     const std::array<Camera, 2> cameras_;
     const vio::StereoCalibration calibration_;
     Eigen::Isometry3d native_body_from_rig_ = Eigen::Isometry3d::Identity();
@@ -1066,6 +1355,9 @@ struct Session::Impl {
         vio::ImuSample endpoint;
         vio::OnlineFrame mapping_frame;
         cv::Mat left, right;
+        // True when the stereo stage ran on the worker from a detached
+        // StereoKeyframePreparation instead of on the tracking thread.
+        bool prepared_stereo = false;
     };
 
     std::optional<PendingKeyframe> pending_keyframe_;
@@ -1081,8 +1373,29 @@ struct Session::Impl {
     // Bounded inertial bridge and recovery gate for the latest visual loss.
     vio::TrackingHealthState tracking_health_;
     vio::TrackingHealthOptions tracking_health_options_;
+
+    // Bounded counters for the asynchronous keyframe hand-off. A candidate that is
+    // never adopted leaves the live estimator's pending IMU interval growing until
+    // the next keyframe, so the reason a candidate was dropped has to be visible.
+    struct AsyncKeyframeCounters {
+        std::uint64_t submitted = 0, completed = 0, adopted = 0;
+        std::uint64_t reject_error = 0, reject_epoch = 0, reject_stamp = 0, reject_last_frame = 0,
+                    reject_result = 0, reject_prepare = 0, reject_trial_threw = 0,
+                    reject_trial = 0, reject_bridge = 0;
+        // Keyframe stereo stages that ran on the worker from a detached preparation.
+        std::uint64_t prepared = 0;
+    } async_keyframe_counters_;
+
+    // Frames solved as forced synchronous keyframes because the pending IMU
+    // interval had spent its margin to the estimator's hard budget.
+    std::uint64_t overdue_keyframe_recoveries_ = 0;
     // One forced stereo keyframe after the bridge recovers.
     bool force_keyframe_pending_ = false;
+    // How many forced-keyframe attempts the current
+    // tracking loss has already spent, and when the loss started.
+    int recovery_attempts_ = 0;
+    std::optional<std::int64_t> recovery_start_;
+    std::optional<std::int64_t> recovery_deadline_;
     // Increments when a metric world frame is (re)established.
     std::uint32_t world_epoch_ = 0;
     std::array<std::optional<std::int64_t>, 2> camera_stamps_{};
@@ -1097,6 +1410,15 @@ struct Session::Impl {
     std::optional<Pose> latest_tracking_from_rig_;
     // Gyro fallback is valid only in the reference that produced this pose.
     std::optional<vio::PoseSample> last_output_pose_;
+    // Transform from the frontend's visual-only pose into the estimator's world
+    // frame, refreshed at every accepted fused estimate. During a VO fallback
+    // the visual pose is mapped through it so the output does not jump between
+    // the two source frame chains. Cleared whenever the frontend restarts.
+    std::optional<Eigen::Isometry3d> visual_to_world_;
+    // First timestamp of the current unbroken VO fallback run. It bounds how
+    // long a rejected frame may keep the session in VO before the epoch is
+    // rebuilt; cleared as soon as the estimator accepts a frame again.
+    std::optional<std::int64_t> vo_fallback_since_;
     std::atomic<std::uint64_t> map_reset_generation_{0};
     std::atomic<std::int64_t> current_image_ns_{-1};
     TaskId next_task_ = 1;
@@ -1105,7 +1427,10 @@ struct Session::Impl {
 };
 
 Session::Session(const RigCalibration& rig, const Options& options)
-    : impl_(std::make_unique<Impl>(rig, options)) {}
+    : Session(rig, options, MapOutput::kSnapshot) {}
+
+Session::Session(const RigCalibration& rig, const Options& options, MapOutput output)
+    : impl_(std::make_unique<Impl>(rig, options, output)) {}
 
 Session::~Session() = default;
 Session::Session(Session&&) noexcept = default;
@@ -1406,11 +1731,54 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
             return;
         if (!state.loss_anchor_)
             state.loss_anchor_ = state.status_.last_visual_pose_timestamp_ns.value_or(timestamp);
-        // An IMU gap invalidates the integration interval itself, so the estimator
-        // cannot continue its timeline; restart like a tracking timeout instead of
-        // freezing the anchor (which would reject every later frame).
-        if (reason == LocalTrackingReason::kMissingInertialCoverage ||
-            timestamp - *state.loss_anchor_ > kMaximumInertialOnlyNs) {
+        // An IMU gap invalidates the integration interval. With continuous IMU
+        // coverage, try forced stereo keyframes before discarding the world frame.
+        const bool deadline_passed = timestamp - *state.loss_anchor_ > MaximumInertialOnlyNs();
+        if (reason != LocalTrackingReason::kMissingInertialCoverage &&
+            RecoverBeforeResetEnabled() && (deadline_passed || state.recovery_deadline_)) {
+            if (!state.recovery_start_)
+                state.recovery_start_ = *state.loss_anchor_;
+            const bool within_budget = timestamp - *state.recovery_start_ < kMaximumRecoveryNs;
+            const bool attempts_left = state.recovery_attempts_ < kMaximumRecoveryAttempts;
+            if (within_budget && attempts_left) {
+                // One forced keyframe per elapsed bridge window: the keyframe it
+                // schedules needs the following frames to actually run, and the
+                // support it restores is only visible on them.
+                if (!state.recovery_deadline_ || timestamp >= *state.recovery_deadline_) {
+                    ++state.recovery_attempts_;
+                    state.recovery_deadline_ = timestamp + MaximumInertialOnlyNs();
+                    state.force_keyframe_pending_ = true;
+                    static std::atomic<int> recovery_reports{80};
+                    if (recovery_reports.fetch_sub(1, std::memory_order_relaxed) > 0)
+                        std::fprintf(stderr,
+                            "VIO_SDK_RECOVER ts=%lld reason=%s attempt=%d epoch=%u "
+                            "since_loss_ms=%.1f\n",
+                            static_cast<long long>(timestamp), TrackingReasonName(reason),
+                            state.recovery_attempts_, state.world_epoch_,
+                            static_cast<double>(timestamp - *state.loss_anchor_) / 1e6);
+                }
+                emit_fallback_pose();
+                state.status_.local_reason = reason;
+                return;
+            }
+        }
+        if (reason == LocalTrackingReason::kMissingInertialCoverage || deadline_passed) {
+            // Export a held pose while the current IMU interval is still available.
+            // Reset clears the old world frame, including its prediction history.
+            const bool hold_pose = reason != LocalTrackingReason::kMissingInertialCoverage;
+            if (hold_pose)
+                emit_fallback_pose();
+            // The world frame is re-anchored at the origin by the rebuild, so every
+            // such reset is a discontinuity in the published trajectory. Say why.
+            static std::atomic<int> reset_reports{80};
+            if (reset_reports.fetch_sub(1, std::memory_order_relaxed) > 0)
+                std::fprintf(stderr,
+                    "VIO_SDK_RESET ts=%lld source=tracking_health reason=%s epoch=%u "
+                    "since_loss_ms=%.1f\n",
+                    static_cast<long long>(timestamp), TrackingReasonName(reason),
+                    state.world_epoch_,
+                    state.loss_anchor_ ? static_cast<double>(timestamp - *state.loss_anchor_) / 1e6
+                                        : -1.0);
             // Keep already queued real samples for exposures after the reset.
             auto queued = std::move(state.imu_);
             const auto stamps = state.camera_stamps_;
@@ -1423,7 +1791,8 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
             state.camera_stamps_ = stamps;
             state.status_.latest_image_timestamp_ns = timestamp;
             state.current_image_ns_.store(timestamp);
-            state.status_.local_tracking = LocalTrackingStatus::kUnavailable;
+            state.status_.local_tracking =
+                hold_pose ? LocalTrackingStatus::kVisualOnly : LocalTrackingStatus::kUnavailable;
             state.status_.local_reason = reason;
             return;
         }
@@ -1451,7 +1820,7 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
         // extra bridge window of inertial propagation from that state instead
         // of dropping the frame (LOST) the moment the two clocks disagree.
         if (samples.empty() || samples.front().time_ns != state.estimator_->GetLastFrameTime() ||
-            timestamp - samples.front().time_ns > 2 * kMaximumInertialOnlyNs) {
+            timestamp - samples.front().time_ns > 2 * MaximumInertialOnlyNs()) {
             emit_fallback_pose();
             return;
         }
@@ -1478,7 +1847,9 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
         // must not enter the inertial-only timeout path on the next image.
         state.loss_anchor_.reset();
     }
-    if (state.loss_anchor_ && timestamp - *state.loss_anchor_ > kMaximumInertialOnlyNs) {
+    if (state.loss_anchor_ && timestamp - *state.loss_anchor_ > MaximumInertialOnlyNs() &&
+        !(state.force_keyframe_pending_ && RecoverBeforeResetEnabled())) {
+        // Pending recovery keyframes must reach the frontend even after the deadline.
         fail_frame(LocalTrackingReason::kTrackingTimeout);
         return output;
     }
@@ -1497,7 +1868,7 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
         }
         // A single late tail need not discard a healthy visual anchor. Do not
         // advance either timeline or emit a pose. The next image must pass
-        // prepare_imu from the original endpoint, including every gap check.
+        // PrepareImuInterval from the original endpoint, including every gap check.
         static const bool kDeferTail = [] {
             const char* value = std::getenv("VIO_DEFER_IMU_TAIL");
             return value && value[0] == '1' && value[1] == '\0';
@@ -1527,10 +1898,18 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
     }
 
     const auto started = std::chrono::steady_clock::now();
-    const auto left = state.cameras_[0].PrepareImage(ToMonoImage(pair[0]));
-    const auto right = state.cameras_[1].PrepareImage(ToMonoImage(pair[1]));
+    const bool cpu_profile = IsCpuProfileEnabled();
+    const std::int64_t cpu_started = cpu_profile ? GetProcessCpuNs() : 0;
+    const auto raw_left = ToMonoImage(pair[0]);
+    const auto raw_right = ToMonoImage(pair[1]);
+    const auto left = state.cameras_[0].PrepareImage(raw_left);
+    const auto right = state.cameras_[1].PrepareImage(raw_right);
     const auto frontend_started = std::chrono::steady_clock::now();
+    const std::int64_t cpu_frontend_start = cpu_profile ? GetProcessCpuNs() : 0;
     vio::StereoFrontendResult visual;
+    // Detached stereo stage for a keyframe decided on this frame, finished on
+    // the worker so the tracking thread does not pay detection + stereo here.
+    std::unique_ptr<vio::StereoKeyframePreparation> preparation;
     const vio::MotionEstimate* seed = nullptr;
 #ifdef SPACEMIT_VSLAM_PREDICTED_LK
     vio::MotionEstimate prediction;
@@ -1575,15 +1954,51 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
         }
     }
 #endif
+    // An accepted keyframe is the only thing that closes the estimator's pending
+    // IMU interval, and the frontend schedule only guarantees one every
+    // max_interval_ms (3 s) against a 5 s hard budget. One dropped asynchronous
+    // candidate would otherwise let the span run past the budget and expire the
+    // whole epoch, so ask the frontend for a keyframe once the margin is spent
+    // and hand it to the estimator synchronously.
+    const bool keyframe_overdue = state.estimator_ && state.initialization_complete_ &&
+        vio::KeyframeIntervalOverdue(state.estimator_->PendingKeyframeIntervalNs(),
+            state.online_.max_pending_keyframe_interval_ns);
+    // The recovery keyframe closes the whole bridge gap in one IMU
+    // interval and brings a fresh landmark set. It must reach the estimator
+    // synchronously: the detached candidate path would defer it to a worker
+    // snapshot and solve this frame as an ordinary transient update instead.
+    bool recovery_keyframe = false;
     try {
+        // A detached stereo task that no pending candidate owns any more must
+        // not keep the frontend's preparation slot: PrepareFrame refuses to run
+        // while one is pending. Idempotent and cheap.
+        if (!state.pending_keyframe_ && !preparation)
+            state.frontend_->CancelPreparation();
         const bool bootstrap_handoff =
             state.async_keyframes_ && state.initialization_complete_ && !state.handoff_map_ready_;
         // A bridge that just recovered sees stale geometry; force one real
         // stereo keyframe before the estimator resumes on it.
-        visual = state.frontend_->Process(timestamp, left, right, seed,
-            bootstrap_handoff || std::exchange(state.force_keyframe_pending_, false),
-            state.pending_keyframe_.has_value(),
-            state.options_.export_pose_inputs || state.options_.export_quality, ready_disparity);
+        const bool forced_pending = std::exchange(state.force_keyframe_pending_, false);
+        const bool force_keyframe = bootstrap_handoff || forced_pending || keyframe_overdue;
+        recovery_keyframe =
+            forced_pending && RecoverBeforeResetEnabled() && state.loss_anchor_.has_value();
+        const bool export_inputs =
+            state.options_.export_pose_inputs || state.options_.export_quality;
+        // Only the plain keyframe point frontend can detach its stereo stage, and
+        // only while no other candidate or preparation owns the slot. The fast
+        // path keeps the streaming inputs (pose inputs and LAS2 depth) on the
+        // synchronous frontend, which is the one that supports them.
+        const bool prepare_stereo = state.async_keyframes_ && state.initialization_complete_ &&
+            state.handoff_map_ready_ && !state.pending_keyframe_ && !export_inputs &&
+            ready_disparity.empty() && !force_keyframe;
+        if (prepare_stereo) {
+            auto started = state.frontend_->PrepareFrame(timestamp, left, right, seed, false);
+            visual = std::move(started.tracking);
+            state.frontend_ = std::move(started.frontend);
+            preparation = std::move(started.preparation);
+        } else
+            visual = state.frontend_->Process(timestamp, left, right, seed, force_keyframe,
+                state.pending_keyframe_.has_value(), export_inputs, ready_disparity);
     } catch (const vio::TrackingFailure& error) {
         const char* profile = std::getenv("SPACEMIT_VSLAM_PROFILE");
         if (profile && std::string_view(profile) == "1")
@@ -1607,6 +2022,7 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
         return output;
     }
     const double frontend_ms = GetElapsedMs(frontend_started);
+    const std::int64_t cpu_after_frontend = cpu_profile ? GetProcessCpuNs() : 0;
     // Field telemetry: upstream sees only "the frame could not support the map". Print the
     // frontend's own accounting so a loss can be attributed to detection, the mono LK, the
     // stereo sweep or the vertical gate instead of being guessed at.
@@ -1625,6 +2041,29 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
                 static_cast<unsigned long long>(state.keyframe_count_),
                 static_cast<unsigned long long>(frame_index - state.last_keyframe_at_),
                 static_cast<int>(visual.keyframe), visual.keyframe_reason.c_str());
+        if (frame_index % 300 == 0) {
+            const auto& c = state.async_keyframe_counters_;
+            std::fprintf(stderr,
+                "VIO_SDK_ASYNC submitted=%llu prepared=%llu completed=%llu adopted=%llu pending=%d "
+                "overdue=%llu "
+                "rej_error=%llu rej_epoch=%llu rej_stamp=%llu rej_last=%llu rej_result=%llu "
+                "rej_prepare=%llu rej_threw=%llu rej_trial=%llu rej_bridge=%llu\n",
+                static_cast<unsigned long long>(c.submitted),
+                static_cast<unsigned long long>(c.prepared),
+                static_cast<unsigned long long>(c.completed),
+                static_cast<unsigned long long>(c.adopted),
+                state.pending_keyframe_.has_value() ? 1 : 0,
+                static_cast<unsigned long long>(state.overdue_keyframe_recoveries_),
+                static_cast<unsigned long long>(c.reject_error),
+                static_cast<unsigned long long>(c.reject_epoch),
+                static_cast<unsigned long long>(c.reject_stamp),
+                static_cast<unsigned long long>(c.reject_last_frame),
+                static_cast<unsigned long long>(c.reject_result),
+                static_cast<unsigned long long>(c.reject_prepare),
+                static_cast<unsigned long long>(c.reject_trial_threw),
+                static_cast<unsigned long long>(c.reject_trial),
+                static_cast<unsigned long long>(c.reject_bridge));
+        }
         static std::atomic<int> keyframe_reason_reports{200};
         if (visual.keyframe && keyframe_reason_reports.fetch_sub(1, std::memory_order_relaxed) > 0)
             std::fprintf(stderr, "VIO_SDK_KF1 ts=%lld reason=%s tracks=%zu\n",
@@ -1667,6 +2106,15 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
             {"tracking.frontend.stereo_seed_ready", ready_disparity.empty() ? 0.0 : 1.0});
     frame.tracks = std::move(visual.tracks);
     frame.lines = std::move(visual.lines);
+    if (frame.tracks.size() < 12) {
+        static std::atomic<int> low_reports{40};
+        if (low_reports.fetch_sub(1, std::memory_order_relaxed) > 0)
+            std::fprintf(stderr,
+                "VIO_LOW_TRACKS ts=%lld tracks=%zu retained=%zu keyframe=%d reason=%s\n",
+                static_cast<long long>(timestamp), frame.tracks.size(),
+                visual.retained_map_tracks.size(), static_cast<int>(visual.keyframe),
+                visual.keyframe_reason.c_str());
+    }
 
     auto pose = frame.visual_body_pose;
     // The tail reports a generic inertial failure when no estimate matches this image.
@@ -1676,6 +2124,7 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
     std::string estimator_diagnostic = "no_estimator";
     Eigen::Vector3d gravity_world = Eigen::Vector3d::Zero();
     double estimator_ms = 0.0, optimization_ms = 0.0, marginalization_ms = 0.0;
+    double estimator_cpu_ms = 0.0;
     if (initialization_pending && output.diagnostics.available)
         output.diagnostics.metrics.push_back({"tracking.estimator.initialization_pending", 1.0});
     bool keyframe_submitted = false, keyframe_adopted = false;
@@ -1694,6 +2143,7 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
         vio::OnlineResult result;
         try {
             const auto estimator_started = std::chrono::steady_clock::now();
+            const std::int64_t cpu_estimator_start = cpu_profile ? GetProcessCpuNs() : 0;
             if (state.async_bootstrap_ && !state.initialization_complete_) {
                 auto prepared = std::make_shared<vio::OnlineEstimator>(*state.estimator_);
                 result = prepared->PrepareInitialization(frame);
@@ -1722,10 +2172,23 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
                 // asking the live estimator to solve against a fixed map.
                 const bool seed_handoff = state.async_keyframes_ &&
                     state.initialization_complete_ && !state.handoff_map_ready_;
-                result = state.async_keyframes_ && state.handoff_map_ready_
-                    ? state.ProcessAsyncKeyframe(frame, visual, endpoint, left, right, output,
-                        keyframe_submitted, keyframe_adopted)
-                    : state.estimator_->Process(frame);
+                if (keyframe_overdue || recovery_keyframe) {
+                    // This frame was forced into a keyframe. A candidate still in
+                    // flight belongs to the old interval and must not be adopted
+                    // after it: release its epoch before solving synchronously.
+                    if (state.pending_keyframe_) {
+                        state.pending_keyframe_.reset();
+                        state.initialization_worker_->Reset(++state.worker_epoch_);
+                        state.frontend_->CancelPreparation();
+                    }
+                    if (keyframe_overdue)
+                        ++state.overdue_keyframe_recoveries_;
+                    result = state.estimator_->Process(frame);
+                } else
+                    result = state.async_keyframes_ && state.handoff_map_ready_
+                        ? state.ProcessAsyncKeyframe(frame, visual, endpoint, raw_left, raw_right,
+                            output, keyframe_submitted, keyframe_adopted, preparation)
+                        : state.estimator_->Process(frame);
                 if (seed_handoff && result.initialized && frame.keyframe &&
                     result.full_window_optimization && !result.estimates.empty() &&
                     result.estimates.back().time_ns == timestamp)
@@ -1738,6 +2201,9 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
                 state.TrimImu(std::move(endpoint));
             }
             estimator_ms = GetElapsedMs(estimator_started);
+            if (cpu_profile)
+                estimator_cpu_ms =
+                    static_cast<double>(GetProcessCpuNs() - cpu_estimator_start) / 1e6;
             optimization_ms = result.optimization_ms;
             marginalization_ms = result.marginalization_ms;
             estimator_had_state = result.initialized;
@@ -1757,9 +2223,16 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
             // the next ordinary frame fails the same way, which flips the mode
             // VO -> VIO -> VO every frame. Let the frontend's own keyframe
             // schedule restore map support and stay steadily in VO until then.
+            // The visual-only pose belongs to the frontend's own frame chain.
+            // Map it into the estimator's world frame with the transform
+            // captured at the last accepted fused estimate so the switch
+            // between the two sources does not jump.
+            const auto fallback_pose = state.visual_to_world_
+                ? vio::AlignVisualFallbackPose(frame.visual_body_pose, *state.visual_to_world_)
+                : frame.visual_body_pose;
             output.image_pose.tracking_from_body =
-                ExportPose(frame.visual_body_pose, state.native_body_from_rig_);
-            state.last_output_pose_ = frame.visual_body_pose;
+                ExportPose(fallback_pose, state.native_body_from_rig_);
+            state.last_output_pose_ = fallback_pose;
             output.visual_only_fallback = true;
             state.status_.local_tracking = LocalTrackingStatus::kVisualOnly;
             state.status_.local_reason = LocalTrackingReason::kInertialEstimationFailed;
@@ -1772,6 +2245,35 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
                 std::fprintf(stderr, "VIO_SDK_VO_FALLBACK ts=%lld what=%s\n",
                     static_cast<long long>(timestamp), failure.what());
             record_keyframe_metrics();
+            // Without accepted updates, the pending IMU interval keeps growing.
+            // Export this VO pose before rebuilding a stalled estimator.
+            if (!state.vo_fallback_since_)
+                state.vo_fallback_since_ = timestamp;
+            if (vio::RebuildAfterEstimatorRejection(
+                    failure.what(), *state.vo_fallback_since_, timestamp)) {
+                static std::atomic<int> reset_reports{80};
+                if (reset_reports.fetch_sub(1, std::memory_order_relaxed) > 0)
+                    std::fprintf(stderr,
+                        "VIO_SDK_RESET ts=%lld source=estimator_rejection what=%s "
+                        "epoch=%u fallback_ms=%.1f\n",
+                        static_cast<long long>(timestamp), failure.what(), state.world_epoch_,
+                        static_cast<double>(timestamp - *state.vo_fallback_since_) / 1e6);
+                // Keep already queued real samples for exposures after the reset.
+                auto queued = std::move(state.imu_);
+                const auto stamps = state.camera_stamps_;
+                Reset();
+                const auto next = std::lower_bound(queued.begin(), queued.end(), timestamp,
+                    [](const auto& sample, auto time) { return sample.time_ns < time; });
+                state.imu_.assign(next == queued.begin() ? next : std::prev(next), queued.end());
+                if (!state.imu_.empty())
+                    state.status_.last_imu_sample_timestamp_ns = state.imu_.back().time_ns;
+                state.camera_stamps_ = stamps;
+                state.status_.latest_image_timestamp_ns = timestamp;
+                state.status_.last_visual_pose_timestamp_ns = timestamp;
+                state.current_image_ns_.store(timestamp);
+                state.status_.local_tracking = LocalTrackingStatus::kVisualOnly;
+                state.status_.local_reason = LocalTrackingReason::kInertialEstimationFailed;
+            }
             return output;
         }
         if (state.estimator_)
@@ -1902,6 +2404,13 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
     output.image_pose.tracking_from_body = ExportPose(pose, state.native_body_from_rig_);
     state.latest_tracking_from_rig_ = output.image_pose.tracking_from_body;
     state.last_output_pose_ = pose;
+    // A fused estimate and the frontend's visual-only pose describe the same
+    // body at the same instant; keep the transform between their frame chains
+    // so a later VO fallback starts from this pose instead of jumping to the
+    // other source.
+    if (estimator_had_state)
+        state.visual_to_world_ = vio::VisualToWorldAlignment(pose, frame.visual_body_pose);
+    state.vo_fallback_since_.reset();
     state.last_track_stamp_ = timestamp;
     if (output.diagnostics.available) {
         auto& metrics = output.diagnostics.metrics;
@@ -1938,7 +2447,7 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
     if (state.mapper_) {
         const auto map_started = std::chrono::steady_clock::now();
         try {
-            state.mapper_->Submit(frame, pose, left, gravity_world, &right);
+            state.mapper_->Submit(frame, pose, left, gravity_world, &raw_right, &raw_left);
             if (!state.options_.mapping.asynchronous)
                 state.mapper_->Drain();
             output.map_pose = ExportPose(state.mapper_->Correct(pose), state.native_body_from_rig_);
@@ -1951,6 +2460,9 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
                                                             : LocalTrackingStatus::kVisualOnly;
     state.status_.local_reason = LocalTrackingReason::kNone;
     state.loss_anchor_.reset();
+    state.recovery_attempts_ = 0;
+    state.recovery_start_.reset();
+    state.recovery_deadline_.reset();
     {
         const auto health = vio::ObserveTrackingHealth(
             state.tracking_health_, state.tracking_health_options_, timestamp, true, true);
@@ -1971,6 +2483,25 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
             std::fprintf(stderr, "VIO_SDK_POSE ts=%lld p=(%.2f %.2f %.2f) |v|=%.3f\n",
                 static_cast<long long>(timestamp), pose.position.x(), pose.position.y(),
                 pose.position.z(), latest.velocity.norm());
+        }
+    }
+    if (cpu_profile) {
+        static std::uint64_t cpu_frames = 0;
+        static double sum_prepare = 0, sum_frontend = 0, sum_estimator = 0, sum_total = 0,
+                    sum_wall = 0;
+        const double frame_cpu_ms = static_cast<double>(GetProcessCpuNs() - cpu_started) / 1e6;
+        sum_prepare += static_cast<double>(cpu_frontend_start - cpu_started) / 1e6;
+        sum_frontend += static_cast<double>(cpu_after_frontend - cpu_frontend_start) / 1e6;
+        sum_estimator += estimator_cpu_ms;
+        sum_total += frame_cpu_ms;
+        sum_wall += GetElapsedMs(started);
+        if (++cpu_frames % 60 == 0) {
+            std::fprintf(stderr,
+                "VIO_SDK_CPU frames=60 prepare_cpu_ms=%.2f frontend_cpu_ms=%.2f "
+                "estimator_cpu_ms=%.2f frame_cpu_ms=%.2f frame_wall_ms=%.2f\n",
+                sum_prepare / 60, sum_frontend / 60, sum_estimator / 60, sum_total / 60,
+                sum_wall / 60);
+            sum_prepare = sum_frontend = sum_estimator = sum_total = sum_wall = 0;
         }
     }
     if (kProfileStages)
@@ -2011,6 +2542,47 @@ std::vector<TimedPose> Session::GetTrajectory(std::uint32_t maximum_poses) const
     return output;
 }
 
+std::vector<TimedPose> Session::FinalizeTrajectory() {
+    auto& state = Impl::RequireSession(impl_);
+    if (!state.mapper_)
+        throw std::logic_error("Finalizing a trajectory requires a mapping session");
+    state.mapper_->Stop();
+    return GetTrajectory();
+}
+
+std::size_t Session::BuildLocalizationMap(const MapExportRequest& request,
+    const std::vector<TimedPose>& poses,
+    const std::function<std::vector<InputImage>(std::int64_t)>& load_images) {
+    auto& state = Impl::RequireSession(impl_);
+    if (!load_images || poses.empty() ||
+        poses.size() > vio::GlobalBackendOptions::kMaxKeyframeLimit ||
+        request.destination.empty() || std::filesystem::exists(request.destination))
+        throw std::invalid_argument("Expected keyframes, a stereo reader and a new destination");
+    const auto build_view = state.MakeViewBuilder(Eigen::Isometry3d::Identity());
+    const auto calibration = state.GetMapGeometry()->calibration;
+    vio::GlobalLocalizationMap views;
+    views.reserve(poses.size());
+    std::int64_t previous = -1;
+    for (const auto& pose : poses) {
+        if (pose.timestamp_ns <= previous)
+            throw std::invalid_argument("Map keyframe timestamps must strictly increase");
+        previous = pose.timestamp_ns;
+        const auto images = load_images(pose.timestamp_ns);
+        const auto stereo = GetStereoImages(state.cameras_, images);
+        if (stereo[0].image->timestamp_ns != previous || stereo[1].image->timestamp_ns != previous)
+            throw std::invalid_argument("Image and optimized pose exposures differ");
+        auto view = build_view(previous, ToMonoImage(stereo[0]), ToMonoImage(stereo[1]));
+        if (view.learned_points.size() < vio::kMinMapLandmarks)
+            continue;
+        view.map_from_camera = ToTransform(pose.pose) * calibration.rig_from_camera;
+        views.push_back(std::move(view));
+    }
+    const auto revision =
+        std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+    WriteMap(request.destination, revision, calibration, views);
+    return views.size();
+}
+
 std::vector<TimedPose> Session::GetLoopClosures() const {
     Impl::RequireSession(impl_);
     // The online backend counts verified loops without exporting live event poses.
@@ -2026,6 +2598,8 @@ MapStatistics Session::GetMapStats() const {
         {{"mapping.submitted", static_cast<double>(stats.admitted)},
             {"mapping.integrated", static_cast<double>(stats.integrated)},
             {"mapping.dropped", static_cast<double>(stats.dropped)},
+            {"mapping.aliked_views", static_cast<double>(stats.aliked_views)},
+            {"mapping.aliked_pairs", static_cast<double>(stats.aliked_pairs)},
             {"mapping.verified_loop_count", static_cast<double>(stats.verified_loops)},
             {"mapping.optimization_count", static_cast<double>(stats.optimizations)}}};
 }
@@ -2056,7 +2630,7 @@ TaskId Session::SaveMap(
     if (!state.mapper_)
         throw std::logic_error("Map export requires a mapping session");
     auto snapshot = state.mapper_->GetLocalizationSnapshot();
-    const auto calibration = state.GetMapCalibration();
+    const auto calibration = state.GetMapGeometry()->calibration;
     const auto instance = state.status_.session_id;
     return state.SubmitTask([snapshot = std::move(snapshot), calibration, instance, request,
                                 completion = std::move(completion)](TaskId id) {
@@ -2112,7 +2686,7 @@ TaskId Session::Relocalize(
     const auto observation = request.observation.impl_;
     if (observation->session_id != state.status_.session_id)
         throw std::invalid_argument("Observation belongs to a different session");
-    const auto calibration = state.GetMapCalibration();
+    const auto calibration = state.GetMapGeometry()->calibration;
     const auto retention =
         std::chrono::milliseconds(state.options_.mapping.observation_retention_ms);
     const auto prior = request.prior
@@ -2137,10 +2711,8 @@ TaskId Session::Relocalize(
         };
         try {
             if (!stale()) {
-                const vio::StereoRectifier rectifier(state.calibration_);
-                cv::Mat rectified;
-                rectifier.RectifyLeft(
-                    state.cameras_[0].PrepareImage(observation->left), &rectified);
+                const auto geometry = state.GetMapGeometry();
+                const cv::Mat rectified = geometry->RectifyLeft(observation->left);
                 const auto key = MapArchiveKey(map.location, map.revision);
                 std::shared_ptr<const MapArchive> archive;
                 {
@@ -2155,12 +2727,11 @@ TaskId Session::Relocalize(
                     state.map_archive_key_ = key;
                 }
                 LocalFeatureSet query_features = features;
-                if (query_features.features.empty() && IsLearnedArchive(archive) &&
+                if (query_features.features.empty() &&
                     state.options_.extract_query_features && !observation->right.empty()) {
                     if (auto* adapter = state.EnsureQueryLearned()) {
-                        const cv::Mat camera_k = state.calibration_.left_k;
-                        const double baseline =
-                            -state.calibration_.right_from_left_translation.at<double>(0);
+                        const auto& camera_k = geometry->camera_k;
+                        const double baseline = calibration.intrinsics.baseline_m;
                         const auto learned_begin = Clock::now();
                         try {
                             const auto learned_set = adapter->Extract(observation->timestamp_ns,
@@ -2190,25 +2761,26 @@ TaskId Session::Relocalize(
                     }
                 }
                 std::vector<char> shortlist;
+                if (state.options_.place.IsEnabled() && !state.resolved_place_.IsEnabled())
+                    throw std::runtime_error("Requested CosPlace assets are unavailable");
                 if (auto encoder = state.EnsurePlace()) {
                     const auto coarse_begin = Clock::now();
                     std::string encode_error;
-                    const auto query_embedding = encoder->Encode(rectified, &encode_error);
+                    const auto query_embedding = encoder->Encode(observation->left, &encode_error);
                     const auto coarse_ms =
                         std::chrono::duration<double, std::milli>(Clock::now() - coarse_begin)
                             .count();
                     shortlist =
                         ShortlistByEmbedding(archive, query_embedding, state.resolved_place_.top_k);
-                    if (shortlist.empty())
-                        std::cerr << "place_shortlist skipped ms=" << coarse_ms << " error=\""
-                                << encode_error << "\"\n";
-                    else
+                    if (shortlist.empty() && state.options_.place.IsEnabled())
+                        throw std::runtime_error("CosPlace retrieval failed: " + encode_error);
+                    if (!shortlist.empty())
                         std::cerr << "place_shortlist candidates=" << shortlist.size()
                                 << " kept=" << state.resolved_place_.top_k << " ms=" << coarse_ms
                                 << '\n';
                 }
                 const auto search =
-                    SearchArchive(archive, rectified, query_features, calibration, prior, extent,
+                    SearchArchive(archive, query_features, calibration, prior, extent,
                         std::min(Clock::now() + std::chrono::seconds(2),
                             observation->capture_time + retention),
                         shortlist.empty() ? nullptr : &shortlist);
@@ -2217,8 +2789,7 @@ TaskId Session::Relocalize(
                 if (pose)
                     result.status = OperationStatus::kSucceeded;
                 else if (search.error == "unsupported descriptor profile" ||
-                    search.error == "query descriptor profile mismatch" ||
-                    search.error == "injected features require a learned descriptor profile")
+                    search.error == "query descriptor profile mismatch")
                     result.status = OperationStatus::kUnsupported;
                 else
                     result.status = OperationStatus::kNotFound;

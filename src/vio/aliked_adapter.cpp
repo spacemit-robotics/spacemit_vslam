@@ -1,10 +1,13 @@
 /**
  * @file aliked_adapter.cpp
- * @brief Keep ALIKED and stereo inference in a persistent helper process.
+ * @brief Extract rectified ALIKED features and triangulate stereo map landmarks.
  * Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "vio/aliked_adapter.h"
+#include "vio/foundation.h"
+
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -28,20 +31,89 @@ namespace {
 
 constexpr std::size_t kFeatureCount = 500;
 constexpr std::size_t kDescriptorDimension = 128;
-constexpr std::size_t kDisparityWidth = 384;
-constexpr std::size_t kDisparityHeight = 288;
-// Pixel grid the ALIKED head scores on, and the grid the LAS2 head reports on.
 constexpr float kAlikedGrid = 512.0F;
-constexpr std::size_t kResponseFloats =
-    kFeatureCount * (2 + kDescriptorDimension + 1) + kDisparityWidth * kDisparityHeight;
-// Depth gates mirror the declared profile: nearer than this the disparity is
-// saturated, farther the depth error stops being useful for verification.
-constexpr float kMinimumDisparity = 1.5F;
-constexpr float kMaximumInverseDepth = 0.15F;
-constexpr float kBorderPixels = 5.0F;
+constexpr int kDisparityWidth = 384;
+constexpr int kDisparityHeight = 288;
+constexpr std::size_t kFeatureFloats = kFeatureCount * (2 + kDescriptorDimension + 1);
+constexpr std::size_t kResponseFloats = kFeatureFloats + kDisparityWidth * kDisparityHeight;
+constexpr int kBorderPx = 6;
+constexpr float kMinDisparityPx = 1.5F;
+constexpr float kMinDepthM = 0.15F;
+constexpr float kMaxVerticalErrorPx = 0.75F;
+
+bool InsideStereoImage(cv::Point2f pixel, cv::Size size) {
+    return pixel.x >= kBorderPx && pixel.y >= kBorderPx && pixel.x < size.width - kBorderPx &&
+        pixel.y < size.height - kBorderPx;
+}
+
+// A bidirectional match still needs texture and local photometric agreement.
+bool PatchesAgree(const cv::Mat& left, const cv::Mat& right, cv::Point2f a, cv::Point2f b) {
+    constexpr int kPatchSize = 9;
+    constexpr double kMinCorrelation = 0.90;
+    cv::Mat first, second;
+    cv::getRectSubPix(left, {kPatchSize, kPatchSize}, a, first);
+    cv::getRectSubPix(right, {kPatchSize, kPatchSize}, b, second);
+    first.convertTo(first, CV_32F);
+    second.convertTo(second, CV_32F);
+    first -= cv::mean(first);
+    second -= cv::mean(second);
+    const double norm = cv::norm(first) * cv::norm(second);
+    return norm > 1.0 && first.dot(second) >= kMinCorrelation * norm;
+}
+
+// Use the measured left-right tracks first. LAS2 supplies disparity only for the remaining
+// ALIKED detections. A single detection can never contribute two landmarks.
+void TriangulateLandmarks(const cv::Mat& left, const cv::Mat& right, double focal_baseline,
+    const float* las2, std::vector<LearnedFeature>& features) {
+    if (features.empty())
+        return;
+    if (!(focal_baseline > 0) || !std::isfinite(focal_baseline))
+        throw std::invalid_argument("Invalid focal length or stereo baseline");
+    std::vector<TrackPoint> seeds;
+    seeds.reserve(features.size());
+    for (const auto& feature : features)
+        seeds.push_back({seeds.size(), {feature.pixel[0], feature.pixel[1]}, 0});
+
+    std::vector<LearnedFeature> accepted;
+    accepted.reserve(seeds.size());
+    const auto valid = [focal_baseline](float disparity) {
+        return disparity > kMinDisparityPx && disparity < focal_baseline / kMinDepthM;
+    };
+    const auto append = [&](std::size_t index, float disparity) {
+        auto& feature = features[index];
+        feature.depth_m = static_cast<float>(focal_baseline / disparity);
+        accepted.push_back(feature);
+    };
+    const auto tracks = TrackGridFeatures(left, right, seeds, 15.0, std::nextafter(0.5, 0.0));
+    for (const auto& match : tracks.points) {
+        const auto a = seeds[match.id].point;
+        const auto b = match.point;
+        const float disparity = a.x - b.x;
+        if (match.error < 15.0F && valid(disparity) &&
+            std::abs(a.y - b.y) < kMaxVerticalErrorPx && InsideStereoImage(a, left.size()) &&
+            InsideStereoImage(b, right.size()) && PatchesAgree(left, right, a, b))
+            append(match.id, disparity);
+    }
+    // Pixel centres and horizontal disparities both scale between the two image grids.
+    const float sx = static_cast<float>(kDisparityWidth) / left.cols;
+    const float sy = static_cast<float>(kDisparityHeight) / left.rows;
+    for (const auto& seed : seeds) {
+        if (features[seed.id].depth_m > 0.0F || !InsideStereoImage(seed.point, left.size()))
+            continue;
+        const int col = std::clamp(static_cast<int>((seed.point.x + 0.5F) * sx),
+            0, kDisparityWidth - 1);
+        const int row = std::clamp(static_cast<int>((seed.point.y + 0.5F) * sy),
+            0, kDisparityHeight - 1);
+        const float disparity = las2[row * kDisparityWidth + col] / sx;
+        const cv::Point2f other(seed.point.x - disparity, seed.point.y);
+        if (valid(disparity) && InsideStereoImage(other, right.size()) &&
+            PatchesAgree(left, right, seed.point, other))
+            append(seed.id, disparity);
+    }
+    features.swap(accepted);
+}
 
 using Clock = std::chrono::steady_clock;
-// Allow for the board's initial model load and lazy LAS2 startup on the first depth request.
 constexpr auto kStartupTimeout = std::chrono::seconds(60);
 constexpr auto kRequestTimeout = std::chrono::seconds(30);
 constexpr auto kTerminateGrace = std::chrono::milliseconds(250);
@@ -226,7 +298,7 @@ LearnedFeatureSet AlikedAdapter::Extract(std::int64_t stamp_ns, const cv::Mat& l
     const cv::Mat& right, const cv::Mat& camera_k, double baseline_m, bool require_depth) {
     if (left.type() != CV_8U || right.type() != CV_8U || left.size() != right.size())
         throw std::runtime_error("expected same-size rectified grayscale stereo");
-    if (camera_k.rows != 3 || camera_k.cols != 3)
+    if (camera_k.type() != CV_64F || camera_k.rows != 3 || camera_k.cols != 3)
         throw std::runtime_error("expected a 3x3 camera matrix");
     if (!pipe_)
         throw std::runtime_error("ALIKED adapter unavailable after transport failure");
@@ -261,75 +333,35 @@ LearnedFeatureSet AlikedAdapter::Extract(std::int64_t stamp_ns, const cv::Mat& l
         pipe_.reset();
         throw;
     }
-    const bool skip_depth = !require_depth;
-
-    const float width = static_cast<float>(left.cols);
-    const float height = static_cast<float>(left.rows);
-    const float focal = static_cast<float>(camera_k.at<double>(0, 0));
-    const float baseline = static_cast<float>(baseline_m);
     const float* scores = &payload[kFeatureCount * (2 + kDescriptorDimension)];
-    const float* disparity = &payload[kFeatureCount * (2 + kDescriptorDimension + 1)];
+    const auto pixel = [](float coordinate, int size) {
+        const float grid = (coordinate + 1.0F) * ((kAlikedGrid - 1.0F) / 2.0F);
+        return std::clamp((grid + 0.5F) * size / kAlikedGrid - 0.5F, 0.0F, float(size - 1));
+    };
     LearnedFeatureSet set;
     set.profile = GetProfile();
     set.features.reserve(kFeatureCount);
     for (std::size_t index = 0; index < kFeatureCount; ++index) {
         const float* raw = &payload[index * 2];
         const float* descriptor = &payload[kFeatureCount * 2 + index * kDescriptorDimension];
-        if (!(scores[index] > 0.0F))
+        if (!(scores[index] > 0.0F) || !std::isfinite(scores[index]) ||
+            !std::isfinite(raw[0]) || !std::isfinite(raw[1]))
             continue;
-        // The head reports normalized coordinates on its own grid; map them back to
-        // the rectified image the caller passed in.
-        const float x =
-            ((raw[0] + 1.0F) * (kAlikedGrid / 2.0F) + 0.5F) * (width / kAlikedGrid) - 0.5F;
-        const float y =
-            ((raw[1] + 1.0F) * (kAlikedGrid / 2.0F) + 0.5F) * (height / kAlikedGrid) - 0.5F;
-        if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0F || y < 0.0F || x >= width ||
-            y >= height)
+        double squared_norm = 0;
+        for (std::size_t i = 0; i < kDescriptorDimension; ++i)
+            squared_norm += static_cast<double>(descriptor[i]) * descriptor[i];
+        const float norm = static_cast<float>(std::sqrt(squared_norm));
+        if (!std::isfinite(norm) || norm <= 1e-6F)
             continue;
-        bool finite = true;
-        float norm = 0.0F;
-        for (std::size_t element = 0; element < kDescriptorDimension; ++element) {
-            finite = finite && std::isfinite(descriptor[element]);
-            norm += descriptor[element] * descriptor[element];
-        }
-        if (!finite || !(norm > 1e-6F))
-            continue;
-        // LAS2 reports on a coarser grid, so sample the disparity at the pixel this
-        // landmark sits on rather than interpolating a depth that was never measured.
-        const int column = std::clamp(
-            static_cast<int>(
-                std::lround((x + 0.5F) * (static_cast<float>(kDisparityWidth) / width) - 0.5F)),
-            0, static_cast<int>(kDisparityWidth) - 1);
-        const int row = std::clamp(
-            static_cast<int>(
-                std::lround((y + 0.5F) * (static_cast<float>(kDisparityHeight) / height) - 0.5F)),
-            0, static_cast<int>(kDisparityHeight) - 1);
-        const float sampled = disparity[row * kDisparityWidth + column] *
-            (width / static_cast<float>(kDisparityWidth));
-        // A localization query only needs pixel + descriptor; the disparity gate exists so
-        // the map keeps usable depth. Callers that pass require_depth=false drop that gate
-        // and the adapter stereo pass with it, at the cost of keeping points the right
-        // image may not see.
-        if (skip_depth) {
-            if (x < kBorderPixels || x >= width - kBorderPixels || y < kBorderPixels ||
-                y >= height - kBorderPixels)
-                continue;
-        } else {
-            if (!std::isfinite(sampled) || !(sampled > kMinimumDisparity) ||
-                !(sampled < focal * baseline / kMaximumInverseDepth))
-                continue;
-            // The right image must actually see the point, otherwise the disparity is
-            // a border artifact rather than a measurement.
-            if (x - sampled < kBorderPixels || x - sampled >= width - kBorderPixels ||
-                y < kBorderPixels || y >= height - kBorderPixels)
-                continue;
-        }
         LearnedFeature feature;
-        feature.pixel = {x, y};
-        std::copy_n(descriptor, kDescriptorDimension, feature.descriptor.begin());
-        feature.depth_m = skip_depth ? 0.0F : focal * baseline / sampled;
+        feature.pixel = {pixel(raw[0], left.cols), pixel(raw[1], left.rows)};
+        for (std::size_t i = 0; i < kDescriptorDimension; ++i)
+            feature.descriptor[i] = descriptor[i] / norm;
         set.features.push_back(feature);
     }
+    if (require_depth)
+        TriangulateLandmarks(left, right, camera_k.at<double>(0, 0) * baseline_m,
+            payload.data() + kFeatureFloats, set.features);
     return set;
 }
 

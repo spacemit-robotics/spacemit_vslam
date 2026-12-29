@@ -85,7 +85,8 @@ InertialState Updated(InertialState updated_state, const Vector& d) {
 }
 }  // namespace
 
-WindowResult OptimizeCurrentState(WindowProblem* problem, const WindowOptions& options) {
+WindowResult OptimizeCurrentState(
+    WindowProblem* problem, const WindowOptions& options, std::size_t min_observations) {
     ConfigureNumericalExecution();
     if (!problem || problem->states.size() < 2 || problem->states.size() > 20 ||
         problem->imu.empty() || problem->imu.back().first + 2 != problem->states.size() ||
@@ -101,8 +102,11 @@ WindowResult OptimizeCurrentState(WindowProblem* problem, const WindowOptions& o
                 throw std::runtime_error("current-state observation index");
             ++visual;
         }
-    if (visual < 12)
-        throw std::runtime_error("current-state solve requires >=12 visual observations");
+    if (min_observations < 1 || min_observations > 12)
+        throw std::runtime_error("invalid current-state observation floor");
+    if (visual < min_observations)
+        throw std::runtime_error("current-state solve requires >=" +
+            std::to_string(min_observations) + " visual observations");
     auto current = problem->states.back();
     auto normal = BuildNormalSystem(*problem, current, options.huber);
     WindowResult result;

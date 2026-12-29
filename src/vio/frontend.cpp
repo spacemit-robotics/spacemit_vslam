@@ -5,14 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "vio/frontend.h"
+#include "vio/tracking_health.h"
 #ifdef VIO_STEREO_GEOMETRY_PROBE
 #include "vio/stereo_geometry.h"
 #endif
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <future>
 #include <limits>
@@ -179,10 +183,63 @@ std::vector<TrackPoint> WithoutDepth(const std::vector<TrackPoint>& features,
     return missing;
 }
 
+// Stereo depth diagnostics. The vertical gate is the first thing to lose depth
+// when the epipolar geometry drifts, and the median |dy| says whether depth
+// collapsed because the scene is far away or because the matches no longer sit
+// on the epipolar line. Both are cheap and were reported as constant zeros.
+struct StereoDepthStats {
+    std::size_t matches = 0, vertical_rejects = 0;
+    // Breakdown of the remaining rejections in AppendStereoDepth: the virtual-rig
+    // projection can drop a match before triangulation, and the disparity/depth
+    // bounds drop what the gate let through.
+    std::size_t rectify_rejects = 0, disparity_rejects = 0, depth_rejects = 0, accepted = 0;
+    // The stereo candidate set is bounded by the feature budget (max 1024), so
+    // the samples live in a fixed array: the diagnostics add no heap traffic to
+    // the keyframe stereo path.
+    static constexpr std::size_t kMaximumSamples = 1024;
+    std::array<double, kMaximumSamples> abs_dy{};
+    std::size_t abs_dy_count = 0;
+
+    void AddAbsDy(double value) {
+        if (abs_dy_count < kMaximumSamples)
+            abs_dy[abs_dy_count++] = value;
+    }
+
+    double MedianAbsDy() {
+        if (abs_dy_count == 0)
+            return 0.0;
+        const auto middle = abs_dy.begin() + abs_dy_count / 2;
+        std::nth_element(abs_dy.begin(), middle, abs_dy.begin() + abs_dy_count);
+        const double upper = *middle;
+        if (abs_dy_count % 2)
+            return upper;
+        return 0.5 * (upper + *std::max_element(abs_dy.begin(), middle));
+    }
+};
+
+// VIO_STEREO_TAN_LIMIT bounds the virtual-rig field of view the stereo depth
+// path accepts (0 = the rectified-image bounds test, the historical behaviour).
+// The virtual pinhole covers only about half of an equidistant sensor, and the
+// textured part of a scene often sits in the border it cannot see: a keyframe
+// then fails the 12-depth floor on matches whose epipolar alignment is perfect.
+double StereoTanLimit() {
+    static const double value = [] {
+        const char* text = std::getenv("VIO_STEREO_TAN_LIMIT");
+        if (!text || !*text)
+            return 0.0;
+        char* end = nullptr;
+        const double parsed = std::strtod(text, &end);
+        if (!end || *end || !std::isfinite(parsed) || parsed < 0.0 || parsed > 4.0)
+            return 0.0;
+        return parsed;
+    }();
+    return value;
+}
+
 void AppendStereoDepth(const std::vector<TrackPoint>& features, const TrackResult& matches,
     const StereoIntrinsics& camera, double max_vertical_px,
     std::vector<StereoTrackMeasurement>* measurements,
-    const StereoRectifier* tracking_geometry = nullptr) {
+    const StereoRectifier* tracking_geometry = nullptr, StereoDepthStats* stats = nullptr) {
     for (const auto& match : matches.points) {
         const auto source = std::find_if(features.begin(), features.end(),
             [&](const auto& tracked_feature) { return tracked_feature.id == match.id; });
@@ -191,14 +248,39 @@ void AppendStereoDepth(const std::vector<TrackPoint>& features, const TrackResul
         auto left = source->point, right = match.point;
         // Horizontal disparity and the vertical residual are only meaningful
         // after both LK measurements have been projected onto the virtual rig.
-        if (tracking_geometry && tracking_geometry->IsUsingSensorPixels() &&
-            (!tracking_geometry->RectifyPoint(source->point, false, left) ||
-                !tracking_geometry->RectifyPoint(match.point, true, right)))
-            continue;
+        if (tracking_geometry && tracking_geometry->IsUsingSensorPixels()) {
+            const double tan_limit = StereoTanLimit();
+            const bool projected = tan_limit > 0.0
+                ? (tracking_geometry->RectifyPointWide(source->point, false, left, tan_limit) &&
+                    tracking_geometry->RectifyPointWide(match.point, true, right, tan_limit))
+                : (tracking_geometry->RectifyPoint(source->point, false, left) &&
+                    tracking_geometry->RectifyPoint(match.point, true, right));
+            if (!projected) {
+                if (stats)
+                    ++stats->rectify_rejects;
+                continue;
+            }
+        }
+        if (stats) {
+            ++stats->matches;
+            const double abs_dy = std::abs(static_cast<double>(left.y) - right.y);
+            stats->AddAbsDy(abs_dy);
+            if (abs_dy > max_vertical_px)
+                ++stats->vertical_rejects;
+        }
         const auto point = TriangulateStereo({left}, {right}, camera, 0.75, 100, max_vertical_px);
-        if (!point.empty())
+        if (!point.empty()) {
             measurements->push_back(
                 {match.id, {left.x, left.y}, {right.x, right.y}, point.front().point});
+            if (stats)
+                ++stats->accepted;
+        } else if (stats) {
+            const double disparity = static_cast<double>(left.x) - right.x;
+            if (disparity < 0.75)
+                ++stats->disparity_rejects;
+            else
+                ++stats->depth_rejects;
+        }
     }
 }
 
@@ -227,6 +309,25 @@ struct RecoveryPair {
         return projected;
     }
 };
+
+// Enabled by default: a forced estimator keyframe whose temporal chain fails
+// discards the stale reference image and re-acquires a fresh stereo keyframe
+// from the current pair instead of losing the frame. VIO_RECAPTURE_KEYFRAME=0
+// turns it off. Read per call so tests and field runs can flip it; only the
+// failure path pays for it.
+bool RecaptureKeyframeEnabled() {
+    const char* value = std::getenv("VIO_RECAPTURE_KEYFRAME");
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+// Built-in grid detector: FAST-9 by default on the same grid as GFTT.
+// SPACEMIT_VSLAM_DETECTOR=gftt selects the GFTT detector instead; unset and
+// the explicit value "fast" both keep FAST-9. Read per call so tests and
+// field runs can flip it; detection only runs on keyframe detection.
+bool GfttDetectorEnabled() {
+    const char* value = std::getenv("SPACEMIT_VSLAM_DETECTOR");
+    return value && std::string(value) == "gftt";
+}
 }  // namespace
 
 struct StereoPreparationIdentity {
@@ -293,7 +394,8 @@ StereoFrontend::StereoFrontend(const StereoCalibration& calibration, const Motio
     detection_threads_ = detection_threads;
     parallel_lines_ = parallel_lines;
     if (parallel_lines_ && (!point_line_.enabled || detector_ || line_detector_ || recovery_))
-        throw std::runtime_error("parallel lines require built-in GFTT/LSD point-line frontend");
+        throw std::runtime_error(
+            "parallel lines require built-in detector/LSD point-line frontend");
     stereo_candidate_budget_ = stereo_candidate_budget;
     stereo_candidate_min_depths_ = stereo_candidate_min_depths;
     if (const char* patch_first = std::getenv("SPACEMIT_VSLAM_PATCH_FIRST")) {
@@ -313,7 +415,8 @@ StereoFrontend::StereoFrontend(const StereoCalibration& calibration, const Motio
     }
     if ((detection_threads_ != 1 && detection_threads_ != 2) ||
         (detection_threads_ == 2 && detector_))
-        throw std::runtime_error("frontend_detection_threads requires 1 or 2 with built-in GFTT");
+        throw std::runtime_error(
+            "frontend_detection_threads requires 1 or 2 with built-in detector");
     ValidateOpticalFlowOptions(initialized_flow_);
     ValidateOpticalFlowOptions(initialization_flow_);
     if (line_factors_ && !point_line_.enabled)
@@ -432,19 +535,80 @@ TrackResult StereoFrontend::GetIntermediateTracks(
     return result;
 }
 
+// A visually lost chain keeps the last accepted reference image and landmarks
+// because every frame since has been rolled back. Nothing derived from that
+// stale image may seed the next frame: drop it together with the tracked
+// features so the keyframe path detects and triangulates a fresh stereo set.
+void StereoFrontend::DiscardVisualChain() {
+    previous_.release();
+    previous_pyramid_.clear();
+    previous_right_raw_.release();
+    features_.clear();
+    landmarks_.clear();
+    keyframe_anchors_.clear();
+    intermediate_images_.clear();
+    intermediate_points_.clear();
+    previous_lines_.clear();
+}
+
 StereoFrontendResult StereoFrontend::Process(TimeNs time, const cv::Mat& left, const cv::Mat& right,
     const MotionEstimate* prediction, bool force_keyframe, bool defer_optional_keyframe,
     bool export_pose_inputs, const cv::Mat& ready_disparity) {
     if (!recovery_ && !point_line_.enabled && !keyframe_.enabled && !geometric_lk_retry_ &&
-        !stereo_seed_provider_)
-        return Advance(time, left, right, prediction, force_keyframe, defer_optional_keyframe,
-            nullptr, export_pose_inputs, ready_disparity);
+        !stereo_seed_provider_) {
+        try {
+            auto result = Advance(time, left, right, prediction, force_keyframe,
+                defer_optional_keyframe, nullptr, export_pose_inputs, ready_disparity);
+            consecutive_failures_ = 0;
+            return result;
+        } catch (...) {
+            ++consecutive_failures_;
+            throw;
+        }
+    }
     // Copy-on-success for opt-in recovery: no partial pose/ID/landmark commit.
     auto candidate = *this;
-    auto result = candidate.Advance(time, left, right, prediction, force_keyframe,
-        defer_optional_keyframe, nullptr, export_pose_inputs, ready_disparity);
-    *this = std::move(candidate);
-    return result;
+    try {
+        auto result = candidate.Advance(time, left, right, prediction, force_keyframe,
+            defer_optional_keyframe, nullptr, export_pose_inputs, ready_disparity);
+        *this = std::move(candidate);
+        consecutive_failures_ = 0;
+        return result;
+    } catch (const TrackingFailure& error) {
+        // A forced estimator handoff must carry real stereo measurements, but
+        // the temporal chain throws before the keyframe decision is reached
+        // once the camera has lost the scene, and the rollback above keeps the
+        // stale reference image. Re-acquire from this pair instead: the same
+        // keyframe path then detects fresh features and triangulates them.
+        if (force_keyframe && !previous_.empty() && RecaptureKeyframeEnabled()) {
+            auto fresh = *this;
+            fresh.DiscardVisualChain();
+            bool recaptured = false;
+            StereoFrontendResult result;
+            try {
+                result = fresh.Advance(time, left, right, prediction, true, defer_optional_keyframe,
+                    nullptr, export_pose_inputs, ready_disparity);
+                recaptured = true;
+            } catch (const std::exception&) {
+                // No stereo support in this pair either; report the original failure.
+            }
+            static std::atomic<int> recapture_reports{80};
+            if (recapture_reports.fetch_sub(1, std::memory_order_relaxed) > 0)
+                std::fprintf(stderr, "VIO_SDK_RECAPTURE ts=%lld result=%s tracks=%zu what=%s\n",
+                    static_cast<long long>(time), recaptured ? "ok" : "failed",
+                    recaptured ? result.tracks.size() : 0, error.what());
+            if (recaptured) {
+                fresh.consecutive_failures_ = 0;
+                *this = std::move(fresh);
+                return result;
+            }
+        }
+        ++consecutive_failures_;
+        throw;
+    } catch (...) {
+        ++consecutive_failures_;
+        throw;
+    }
 }
 
 void StereoFrontend::SetStereoSeedProvider(
@@ -763,6 +927,7 @@ StereoFrontendResult StereoFrontend::Advance(TimeNs time, const cv::Mat& left, c
         (!intermediate_images_.empty() && time <= intermediate_images_.back().time))
         throw std::runtime_error("frontend timestamp not increasing");
     StereoFrontendResult result;
+    const bool retry_allowed = FrontendRetryAllowed(consecutive_failures_);
     auto flow = estimator_initialized_ ? initialized_flow_ : initialization_flow_;
     // Keep both pyramids available across the first fast transition. Only cap
     // temporal search for short, low-rotation steps with a valid IMU prior.
@@ -954,7 +1119,7 @@ StereoFrontendResult StereoFrontend::Advance(TimeNs time, const cv::Mat& left, c
             const char* value = std::getenv("VIO_SKIP_PREDICTED_EQUALIZATION");
             return value && value[0] == '1' && value[1] == '\0';
         }();
-        if (object.size() < 12 && !(prediction && kSkipPredictedEqualization)) {
+        if (retry_allowed && object.size() < 12 && !(prediction && kSkipPredictedEqualization)) {
             result.temporal_recovery_attempted = true;
             cv::Mat normalized_previous, normalized_current;
             cv::equalizeHist(previous_, normalized_previous);
@@ -985,7 +1150,7 @@ StereoFrontendResult StereoFrontend::Advance(TimeNs time, const cv::Mat& left, c
                 : EstimateCameraMotion(object, image, rectifier_.camera_, motion_);
         } catch (const std::runtime_error&) {
             bool refreshed_motion = false;
-            if (object.size() < 12) {
+            if (retry_allowed && object.size() < 12) {
                 // A difficult frame may fail only because the strict 1 px
                 // round-trip gate rejects otherwise geometrically consistent
                 // tracks. Retry once with a bounded 3 px gate, then require
@@ -1021,7 +1186,7 @@ StereoFrontendResult StereoFrontend::Advance(TimeNs time, const cv::Mat& left, c
                     correspondences();
                 }
             }
-            if (!refreshed_motion && geometric_lk_retry_ &&
+            if (!refreshed_motion && retry_allowed && geometric_lk_retry_ &&
                 (flow.window_size < 21 || flow.max_level < 3)) {
                 result.geometric_lk_retry_attempted = true;
                 const auto original = tracks;
@@ -1039,7 +1204,8 @@ StereoFrontendResult StereoFrontend::Advance(TimeNs time, const cv::Mat& left, c
                     correspondences();
                 }
             }
-            if (!refreshed_motion && keyframe_.enabled && !previous_right_raw_.empty()) {
+            if (!refreshed_motion && retry_allowed && keyframe_.enabled &&
+                !previous_right_raw_.empty()) {
                 result.stereo_depth_refresh_attempted = true;
                 const auto refresh_begin = std::chrono::steady_clock::now();
                 const auto before_refresh = object.size();
@@ -1418,9 +1584,25 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
     // Pose composition and retained-track assignment are small unclassified
     // overhead between the temporal/PnP and detection stages.
     stage_begin = std::chrono::steady_clock::now();
+    // Bootstrap frames are all keyframes and pay detection plus the stereo
+    // sweep on every frame, so startup frames exceed the live budget. A smaller
+    // initialization-only budget (SPACEMIT_VSLAM_INIT_FEATURES, 32..576) trims
+    // those frames; the initialized budget below is unchanged.
+    static const int initialization_feature_budget = [] {
+        const char* text = std::getenv("SPACEMIT_VSLAM_INIT_FEATURES");
+        if (!text || !*text)
+            return 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(text, &end, 10);
+        if (!end || *end || parsed < 32 || parsed > 576)
+            return 0;
+        return static_cast<int>(parsed);
+    }();
     const int active_budget = estimator_initialized_ && initialized_max_features_
         ? initialized_max_features_
-        : max_features_;
+        : (estimator_initialized_ || initialization_feature_budget == 0
+                ? max_features_
+                : std::min(max_features_, initialization_feature_budget));
     if (features_.size() > static_cast<std::size_t>(active_budget)) {
         // Preserve spatial coverage and stable IDs. Only a stereo keyframe may
         // shrink the set; initialization and non-keyframe map observations keep
@@ -1445,12 +1627,9 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
             detected.push_back({next_id_++, point, 0.0F});
         }
     } else if (result.detector_invoked) {
-        // Use FAST-9 unless SPACEMIT_VSLAM_DETECTOR selects GFTT. Both share
-        // the same grid as GFTT. LK keeps doing tracking and sub-pixel refinement.
-        static const bool kFastDetector = [] {
-            const char* value = std::getenv("SPACEMIT_VSLAM_DETECTOR");
-            return !value || !*value || std::string(value) == "fast";
-        }();
+        // Built-in grid detector: FAST-9 by default on the same grid as GFTT.
+        // SPACEMIT_VSLAM_DETECTOR=gftt selects GFTT instead. LK keeps doing
+        // tracking and sub-pixel refinement.
         static const int kFastThreshold = [] {
             const char* value = std::getenv("SPACEMIT_VSLAM_FAST_THRESHOLD");
             if (!value || !*value)
@@ -1471,11 +1650,11 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
                 return 7.0F;
             return parsed;
         }();
-        if (kFastDetector)
+        if (GfttDetectorEnabled())
+            detected = DetectGridFeatures(gray, 8, 6, 12, &next_id_, detection_threads_);
+        else
             detected = DetectGridFeaturesFast(
                 gray, 8, 6, 12, kFastThreshold, kFastMinDistance, &next_id_, detection_threads_);
-        else
-            detected = DetectGridFeatures(gray, 8, 6, 12, &next_id_, detection_threads_);
     }
     // A row-major budget would spend most candidates near a distorted edge.
     // Spread detections across the sensor before applying the feature limit.
@@ -1503,7 +1682,22 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
         return TrackStereoGeometry(
             current_pyramid, right_pyramid, candidates, rectifier_.camera_, flow);
 #else
-        return TrackGridFeatures(current_pyramid, right_pyramid, candidates, 30, 1.0, flow);
+        // The forward-backward round-trip gate is the stereo match limit in the
+        // field: on an equidistant rig the right image is a different projection,
+        // so a genuine match can still land above 1 px. The vertical gate and the
+        // disparity/depth bounds below reject what the round trip lets through.
+        static const double stereo_round_trip = [] {
+            const char* value = std::getenv("SPACEMIT_VSLAM_STEREO_FB");
+            if (!value || !*value)
+                return 1.0;
+            char* end = nullptr;
+            const double parsed = std::strtod(value, &end);
+            if (!end || *end || !std::isfinite(parsed) || parsed < 0.5 || parsed > 8.0)
+                return 1.0;
+            return parsed;
+        }();
+        return TrackGridFeatures(
+            current_pyramid, right_pyramid, candidates, 30, stereo_round_trip, flow);
 #endif
     };
     std::vector<StereoTrackMeasurement> measurements;
@@ -1511,14 +1705,15 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
     // patch matcher enforces that, while the unconstrained LK search keeps its own vertical
     // drift. Measure both and let the constrained pass supply depth first.
     std::size_t patch_matches = 0, lk_tracked = 0;
+    StereoDepthStats stereo_depth;
     RecoveryPair pair{rectifier_, gray, other, {}, {}};
     if (stereo_patch_first_ && estimator_initialized_) {
         const auto projected = pair.Prepare(features_);
         const auto constrained =
             MatchStereoPatches(pair.first, pair.second, projected, 128, stereo_vertical_search_px_);
         patch_matches = constrained.points.size();
-        AppendStereoDepth(
-            projected, constrained, rectifier_.camera_, stereo_vertical_px_, &measurements);
+        AppendStereoDepth(projected, constrained, rectifier_.camera_, stereo_vertical_px_,
+            &measurements, nullptr, &stereo_depth);
         result.stereo_ms = stage_ms();
     }
     if (!stereo_patch_first_ || measurements.size() < 12) {
@@ -1527,8 +1722,8 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
                                             : track_stereo(WithoutDepth(features_, measurements));
         lk_tracked = stereo.points.size();
         measurements.reserve(measurements.size() + stereo.points.size());
-        AppendStereoDepth(
-            features_, stereo, rectifier_.camera_, stereo_vertical_px_, &measurements, &rectifier_);
+        AppendStereoDepth(features_, stereo, rectifier_.camera_, stereo_vertical_px_, &measurements,
+            &rectifier_, &stereo_depth);
         result.stereo_candidate_initial_depths = measurements.size();
         result.stereo_ms += stage_ms();
         const bool low_stereo_support = stereo_candidate_min_depths_ == 0 ||
@@ -1569,8 +1764,8 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
         const auto recovery = MatchStereoPatches(
             pair.first, pair.second, missing, 64, stereo_vertical_search_px_, 96);
         patch_matches += recovery.points.size();
-        AppendStereoDepth(
-            missing, recovery, rectifier_.camera_, stereo_vertical_px_, &measurements);
+        AppendStereoDepth(missing, recovery, rectifier_.camera_, stereo_vertical_px_, &measurements,
+            nullptr, &stereo_depth);
     }
     constexpr std::size_t kLiveSeedMinimumDepths = 60;
     const auto minimum_depths =
@@ -1586,8 +1781,8 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
             const auto refined =
                 RefineStereoSeeds(pair.first, pair.second, missing, disparity, rectifier_.camera_);
             const auto before = measurements.size();
-            AppendStereoDepth(
-                missing, refined, rectifier_.camera_, stereo_vertical_px_, &measurements);
+            AppendStereoDepth(missing, refined, rectifier_.camera_, stereo_vertical_px_,
+                &measurements, nullptr, &stereo_depth);
             result.stereo_seed_matches = measurements.size() - before;
         }
     }
@@ -1631,10 +1826,21 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
                 }),
             measurements.end());
     }
+    // How much support the previous landmark set could still propagate: the
+    // count that an ordinary frame would report if this keyframe were skipped.
+    const std::size_t prior_landmarks = landmarks_.size();
+    std::size_t propagatable = 0;
+    for (const auto& feature : features_)
+        if (std::any_of(landmarks_.begin(), landmarks_.end(),
+                [&](const auto& matched_landmark) { return matched_landmark.id == feature.id; }))
+            ++propagatable;
     landmarks_.clear();
     std::vector<TrackPoint> supported_features;
     result.stereo_patch_recovery = valid_depth < 12;
     result.stereo_patch_matches = patch_matches;
+    result.stereo_lk_matches = stereo_depth.matches;
+    result.stereo_vertical_rejects = stereo_depth.vertical_rejects;
+    result.stereo_median_abs_dy = stereo_depth.MedianAbsDy();
     for (const auto& measurement : measurements) {
         const auto source = std::find_if(features_.begin(), features_.end(),
             [&](const auto& tracked_feature) { return tracked_feature.id == measurement.id; });
@@ -1648,7 +1854,15 @@ StereoFrontendResult StereoFrontend::FinishStereoKeyframe(TimeNs time, const cv:
             " lk_valid=" + std::to_string(valid_depth) +
             " patch_tracked=" + std::to_string(patch_matches) +
             " patch_valid=" + std::to_string(measurements.size() - valid_depth) +
-            " candidates=" + std::to_string(features_.size()));
+            " candidates=" + std::to_string(features_.size()) +
+            " median_dy=" + std::to_string(result.stereo_median_abs_dy) +
+            " vertical_rejects=" + std::to_string(stereo_depth.vertical_rejects) +
+            " gate=" + std::to_string(stereo_vertical_px_) +
+            " rect_rej=" + std::to_string(stereo_depth.rectify_rejects) +
+            " disp_rej=" + std::to_string(stereo_depth.disparity_rejects) +
+            " depth_rej=" + std::to_string(stereo_depth.depth_rejects) +
+            " accepted=" + std::to_string(stereo_depth.accepted) + " prior_landmarks=" +
+            std::to_string(prior_landmarks) + " propagatable=" + std::to_string(propagatable));
     // The mapper still receives real stereo measurements only. Optional old
     // accepted IDs use their actual left pixels and propagated prediction seed.
     for (const auto& point : retained) {
@@ -1890,7 +2104,8 @@ InertialCalibration ReadInertialCalibration(const std::string& filename) {
             (calibration.frontend_detector != "gftt" || !calibration.point_line.enabled ||
                 calibration.opencv_threads != 1)))
         throw std::runtime_error(
-            "frontend_parallel_lines requires 0 or 1 with GFTT/LSD and opencv_threads=1");
+            "frontend_parallel_lines requires 0 or 1 with built-in detector/LSD and "
+            "opencv_threads=1");
     calibration.frontend_parallel_lines = parallel_lines != 0;
     const auto feature_budget = input["frontend_max_features"];
     optional_int("frontend_detection_threads", &calibration.frontend_detection_threads);
@@ -1899,7 +2114,8 @@ InertialCalibration ReadInertialCalibration(const std::string& filename) {
         (calibration.frontend_detection_threads == 2 &&
             (calibration.frontend_detector != "gftt" || calibration.opencv_threads != 1)))
         throw std::runtime_error(
-            "frontend_detection_threads requires 1 or 2 with GFTT and opencv_threads=1");
+            "frontend_detection_threads requires 1 or 2 with built-in detector and "
+            "opencv_threads=1");
     if (!feature_budget.empty()) {
         if (!feature_budget.isInt())
             throw std::runtime_error("frontend_max_features must be an integer");

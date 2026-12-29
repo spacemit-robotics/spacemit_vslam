@@ -113,6 +113,11 @@ struct OnlineResult {
     std::size_t rejected_projection_observations = 0;
     std::size_t monocular_constraints = 0;
     TimeNs integrated_interval_ns = 0;
+    // A tracked frame below the 12-observation floor was solved with the
+    // weak-support guards instead of being rejected.
+    bool weak_support_update = false;
+    // The weak-support retry ran and its guards rejected the solve.
+    bool weak_support_rejected = false;
 };
 
 class OnlineEstimator {
@@ -156,6 +161,14 @@ public:
 
     TimeNs GetLastFrameTime() const {
         return last_time_;
+    }
+
+    // Duration of the IMU interval accumulated since the last accepted keyframe.
+    // Zero until the estimator has accepted an initialized frame.
+    TimeNs PendingKeyframeIntervalNs() const {
+        return imu_since_keyframe_.empty()
+            ? 0
+            : imu_since_keyframe_.back().time_ns - imu_since_keyframe_.front().time_ns;
     }
 
     const std::vector<std::uint64_t>& GetMapTrackIds() const {

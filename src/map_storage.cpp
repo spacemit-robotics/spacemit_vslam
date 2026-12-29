@@ -6,6 +6,7 @@
  */
 #include "map_storage.h"
 
+#include "vio/aliked_adapter.h"
 #include "vio/descriptor_matcher.h"
 
 #include <opencv2/calib3d.hpp>
@@ -27,8 +28,6 @@
 namespace spacemit_vslam::localization {
 namespace {
 
-// Both the mapping adapter and externally supplied query features use this profile.
-constexpr const char* kLearnedProfile = "aliked500_las2_rectified_v1";
 constexpr int kLearnedDimension = 128;
 // Matches the ALIKED verification tier: L2 mutual nearest neighbour ratio.
 constexpr double kLearnedRatio = 0.72;
@@ -42,22 +41,6 @@ cv::Mat IsValidMatrix(const Eigen::Isometry3d& pose) {
         for (int column = 0; column < 4; ++column)
             matrix.at<double>(row, column) = pose.matrix()(row, column);
     return matrix;
-}
-
-Eigen::Isometry3d ReadPose(const cv::FileNode& entry) {
-    cv::Mat matrix;
-    entry >> matrix;
-    if (matrix.type() != CV_64F || matrix.rows != 4 || matrix.cols != 4 || !cv::checkRange(matrix))
-        throw std::runtime_error("Invalid map pose");
-    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
-    for (int row = 0; row < 4; ++row)
-        for (int column = 0; column < 4; ++column)
-            pose.matrix()(row, column) = matrix.at<double>(row, column);
-    if (!pose.matrix().row(3).isApprox(Eigen::RowVector4d(0, 0, 0, 1), 1e-8) ||
-        !(pose.linear().transpose() * pose.linear()).isApprox(Eigen::Matrix3d::Identity(), 1e-7) ||
-        std::abs(pose.linear().determinant() - 1) > 1e-7)
-        throw std::runtime_error("Map pose is not rigid");
-    return pose;
 }
 
 cv::Mat Intrinsics(const MapCalibration& calibration) {
@@ -130,7 +113,6 @@ constexpr std::uint32_t kBinarySchema = 1;
 constexpr std::uint32_t kBinarySchemaWithPlace = 2;
 constexpr std::uint32_t kPlaceDimension = 512;
 constexpr std::uint8_t kDescriptorFloat32 = 0;
-constexpr std::uint8_t kDescriptorUint8 = 1;
 
 void WriteDouble(std::ostream& stream, double value) {
     stream.write(reinterpret_cast<const char*>(&value), sizeof(value));
@@ -140,31 +122,18 @@ void WriteUint32(std::ostream& stream, std::uint32_t value) {
     stream.write(reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
-// Same fields as the text artifact, encoded flat. A text map costs a parse per query
-// on the target, which is what bounds how dense a map can be; this removes that cost
-// without changing a single geometric quantity.
 void WriteMapBinary(const std::filesystem::path& staging, const std::string& revision,
     const MapCalibration& calibration,
     const std::vector<const vio::GlobalLocalizationView*>& views) {
     std::ofstream stream(staging, std::ios::binary);
     if (!stream)
         throw std::runtime_error("Cannot create map artifact");
-    const std::string profile = kLearnedProfile;
-    // Embeddings are optional: a map built without a place encoder keeps schema 1.
-    std::uint32_t place_dimension = 0;
+    const std::string profile = vio::AlikedAdapter::GetProfile();
     for (const auto* view : views)
-        if (!view->embedding.empty()) {
-            if (view->embedding.size() != kPlaceDimension)
-                throw std::runtime_error("Invalid place embedding dimension");
-            place_dimension = kPlaceDimension;
-            break;
-        }
-    if (place_dimension)
-        for (const auto* view : views)
-            if (view->embedding.size() != kPlaceDimension)
-                throw std::runtime_error("Partial place embedding set");
+        if (view->embedding.size() != kPlaceDimension)
+            throw std::runtime_error("A map view needs a 512-dimensional CosPlace embedding");
     stream.write(kBinaryMagic, sizeof(kBinaryMagic));
-    WriteUint32(stream, place_dimension ? kBinarySchemaWithPlace : kBinarySchema);
+    WriteUint32(stream, kBinarySchemaWithPlace);
     WriteUint32(stream, static_cast<std::uint32_t>(calibration.image_size.width));
     WriteUint32(stream, static_cast<std::uint32_t>(calibration.image_size.height));
     WriteUint32(stream, static_cast<std::uint32_t>(profile.size()));
@@ -175,8 +144,7 @@ void WriteMapBinary(const std::filesystem::path& staging, const std::string& rev
     stream.write(&descriptor_type, 1);
     const char padding[7] = {};
     stream.write(padding, sizeof(padding));
-    if (place_dimension)
-        WriteUint32(stream, place_dimension);
+    WriteUint32(stream, kPlaceDimension);
     WriteDouble(stream, calibration.intrinsics.baseline_m);
     const auto intrinsics = Intrinsics(calibration);
     for (int row = 0; row < 3; ++row)
@@ -205,59 +173,12 @@ void WriteMapBinary(const std::filesystem::path& staging, const std::string& rev
         }
         stream.write(reinterpret_cast<const char*>(view.learned_descriptors.data()),
             static_cast<std::streamsize>(count) * kLearnedDimension * sizeof(float));
-        if (place_dimension)
-            stream.write(reinterpret_cast<const char*>(view.embedding.data()),
-                static_cast<std::streamsize>(place_dimension) * sizeof(float));
+        stream.write(reinterpret_cast<const char*>(view.embedding.data()),
+            static_cast<std::streamsize>(kPlaceDimension) * sizeof(float));
     }
     stream.close();
     if (!stream)
         throw std::runtime_error("Cannot write map artifact");
-}
-
-void WriteMapYaml(const std::filesystem::path& staging, const std::string& revision,
-    const MapCalibration& calibration, const vio::GlobalLocalizationMap& views) {
-    cv::FileStorage file(staging.string(), cv::FileStorage::WRITE | cv::FileStorage::FORMAT_YAML);
-    if (!file.isOpened())
-        throw std::runtime_error("Cannot create map artifact");
-    file << "schema" << 1 << "revision" << revision << "descriptor_profile" << "orb384"
-        << "width" << calibration.image_size.width << "height" << calibration.image_size.height
-        << "intrinsics" << Intrinsics(calibration) << "baseline"
-        << calibration.intrinsics.baseline_m << "rig_from_camera"
-        << IsValidMatrix(calibration.rig_from_camera) << "views" << "[";
-    for (const auto& view : views) {
-        if (view.camera_points.size() < 20 || view.camera_points.size() > 2400 ||
-            view.descriptors.size() != view.camera_points.size())
-            throw std::runtime_error("Invalid ORB landmark geometry");
-        const auto count = static_cast<int>(view.camera_points.size());
-        cv::Mat points(count, 3, CV_32F);
-        cv::Mat descriptors(count, 32, CV_8U);
-        for (int i = 0; i < count; ++i) {
-            std::copy_n(view.camera_points[i].data(), 3, points.ptr<float>(i));
-            std::copy_n(view.descriptors[i].data(), 32, descriptors.ptr<unsigned char>(i));
-        }
-        file << "{" << "timestamp_ns" << std::to_string(view.timestamp_ns) << "map_from_camera"
-            << IsValidMatrix(view.map_from_camera) << "points" << points << "descriptors"
-            << descriptors;
-        if (!view.embedding.empty()) {
-            cv::Mat embedding(1, static_cast<int>(view.embedding.size()), CV_32F,
-                const_cast<float*>(view.embedding.data()));
-            file << "embedding" << embedding;
-        }
-        file << "}";
-    }
-    // OpenCV's file-backed writer does not report a failed flush. Verify a final
-    // YAML comment before publication without buffering the entire encoded map.
-    constexpr char kEndMarker[] = "end of map";
-    file << "]";
-    file.writeComment(kEndMarker);
-    file.release();
-    std::ifstream saved(staging, std::ios::binary);
-    constexpr std::streamoff kTailBytes = 32;
-    char tail[kTailBytes];
-    saved.seekg(-kTailBytes, std::ios::end);
-    if (!saved.read(tail, kTailBytes) ||
-        std::string_view(tail, kTailBytes).find(kEndMarker) == std::string_view::npos)
-        throw std::runtime_error("Cannot finish writing map artifact");
 }
 
 }  // namespace
@@ -267,37 +188,27 @@ void WriteMap(const std::filesystem::path& destination, const std::string& revis
     if (views.empty())
         throw std::runtime_error("Map has no keyframe with usable geometry");
 
-    // Depth filtering can discard all learned landmarks in early views. Keep the
-    // configured profile even when no view passes, so callers can retry later.
-    bool learned = false;
     std::vector<const vio::GlobalLocalizationView*> usable;
     for (const auto& view : views) {
-        if (!view.learned_profile.empty() && view.learned_profile != kLearnedProfile)
+        if (view.learned_profile != vio::AlikedAdapter::GetProfile())
             throw std::runtime_error("Unsupported map descriptor profile");
-        if (view.learned_profile.empty() && view.learned_points.empty() &&
-            view.learned_descriptors.empty())
-            continue;
-        learned = true;
         const auto count = view.learned_points.size();
-        if (count >= 20 && count <= 2400 &&
+        if (count >= vio::kMinMapLandmarks && count <= 2400 &&
             view.learned_descriptors.size() == count * kLearnedDimension)
             usable.push_back(&view);
     }
-    if (learned && usable.empty())
-        throw std::runtime_error("Map has no keyframe with usable learned geometry");
+    if (usable.empty())
+        throw std::runtime_error("Map has no keyframe with usable ALIKED geometry");
 
     // Only the writer that created the directory may roll it back. A hard link
     // publishes a complete file without replacing any prior publication.
-    const auto staging = destination / (learned ? ".pending.bin" : ".pending.yaml");
-    const auto artifact = destination / (learned ? "map.bin" : "map.yaml");
+    const auto staging = destination / ".pending.bin";
+    const auto artifact = destination / "map.bin";
     if (!std::filesystem::create_directory(destination))
         throw std::runtime_error("Map destination already exists");
     std::error_code cleanup_error;
     try {
-        if (learned)
-            WriteMapBinary(staging, revision, calibration, usable);
-        else
-            WriteMapYaml(staging, revision, calibration, views);
+        WriteMapBinary(staging, revision, calibration, usable);
         std::filesystem::create_hard_link(staging, artifact);
     } catch (...) {
         std::filesystem::remove(staging, cleanup_error);
@@ -317,26 +228,11 @@ public:
     };
 
     std::string profile_;
-    bool legacy_ = true;
-    int dimension_ = 32;
     std::vector<StoredView> views_;
 };
 
-bool IsLearnedArchive(const std::shared_ptr<const MapArchive>& archive) {
-    return archive && !archive->legacy_;
-}
-
-std::filesystem::path MapArtifact(const std::filesystem::path& source) {
-    // map.bin wins when present: same content, no text parse.
-    const auto binary = source / "map.bin";
-    std::error_code ignored;
-    if (std::filesystem::exists(binary, ignored))
-        return binary;
-    return source / "map.yaml";
-}
-
 std::string MapArchiveKey(const std::filesystem::path& source, const std::string& revision) {
-    const auto path = MapArtifact(source);
+    const auto path = source / "map.bin";
     std::error_code ignored;
     const auto size = std::filesystem::file_size(path, ignored);
     if (ignored)
@@ -346,9 +242,6 @@ std::string MapArchiveKey(const std::filesystem::path& source, const std::string
         std::to_string(stamp.time_since_epoch().count());
 }
 
-// Binary artifact. The header mirrors the YAML fields one-for-one so the same
-// validation applies; only the encoding differs. Text parsing dominates a YAML
-// search on the target, so this exists to remove that cost, not to change geometry.
 namespace {
 
 template <class T>
@@ -416,13 +309,9 @@ std::shared_ptr<const MapArchive> LoadMapBinary(const std::filesystem::path& pat
         throw std::runtime_error("Map version, calibration or capacity mismatch");
     auto archive = std::make_shared<MapArchive>();
     archive->profile_ = profile;
-    archive->legacy_ = profile.empty() || profile == "orb1200" || profile == "orb384";
-    if (!archive->legacy_ && profile != kLearnedProfile)
+    if (profile != vio::AlikedAdapter::GetProfile())
         throw std::runtime_error("Unsupported map descriptor profile");
-    archive->dimension_ = static_cast<int>(dimension);
-    const int expected_dimension = archive->legacy_ ? 32 : kLearnedDimension;
-    const auto expected_type = archive->legacy_ ? kDescriptorUint8 : kDescriptorFloat32;
-    if (archive->dimension_ != expected_dimension || descriptor_type != expected_type)
+    if (dimension != kLearnedDimension || descriptor_type != kDescriptorFloat32)
         throw std::runtime_error("Map descriptor encoding mismatch");
     archive->views_.reserve(view_count);
     for (std::uint32_t index = 0; index < view_count; ++index) {
@@ -440,11 +329,9 @@ std::shared_ptr<const MapArchive> LoadMapBinary(const std::filesystem::path& pat
         view.points = cv::Mat(static_cast<int>(count), 3, CV_32F);
         ReadExactly(stream, view.points.data, static_cast<std::size_t>(count) * 3 * sizeof(float),
             "view points");
-        view.descriptors = cv::Mat(
-            static_cast<int>(count), archive->dimension_, archive->legacy_ ? CV_8U : CV_32F);
+        view.descriptors = cv::Mat(static_cast<int>(count), kLearnedDimension, CV_32F);
         ReadExactly(stream, view.descriptors.data,
-            static_cast<std::size_t>(count) * archive->dimension_ *
-                (archive->legacy_ ? 1 : sizeof(float)),
+            static_cast<std::size_t>(count) * kLearnedDimension * sizeof(float),
             "view descriptors");
         if (!cv::checkRange(view.points))
             throw std::runtime_error("Invalid saved landmark geometry");
@@ -465,72 +352,12 @@ std::shared_ptr<const MapArchive> LoadMapBinary(const std::filesystem::path& pat
 
 std::shared_ptr<const MapArchive> LoadMap(const std::filesystem::path& source,
     const std::string& revision, const MapCalibration& calibration) {
-    const auto path = MapArtifact(source);
-    if (path.extension() == ".bin")
-        return LoadMapBinary(path, revision, calibration);
-    // Guards the parse tree cv::FileStorage builds for the whole file, not any
-    // repository or disk quota. The binding limit is the search deadline, which is
-    // measured on the target; this only rejects a pathological file before the
-    // allocator does.
-    if (std::filesystem::file_size(path) > kMaximumMapBytes)
-        throw std::runtime_error("Map file exceeds the parse budget");
-    cv::FileStorage file(path.string(), cv::FileStorage::READ);
-    cv::Mat intrinsics;
-    file["intrinsics"] >> intrinsics;
-    const auto entries = file["views"];
-    const auto stored_revision = static_cast<std::string>(file["revision"]);
-    if (static_cast<int>(file["schema"]) != 1 || stored_revision.empty() ||
-        (!revision.empty() && revision != stored_revision) ||
-        static_cast<int>(file["width"]) != calibration.image_size.width ||
-        static_cast<int>(file["height"]) != calibration.image_size.height ||
-        intrinsics.type() != CV_64F || intrinsics.size() != cv::Size(3, 3) ||
-        !cv::checkRange(intrinsics) ||
-        cv::norm(intrinsics, Intrinsics(calibration), cv::NORM_INF) > 1e-4 ||
-        !std::isfinite(static_cast<double>(file["baseline"])) ||
-        std::abs(static_cast<double>(file["baseline"]) - calibration.intrinsics.baseline_m) >
-            1e-7 ||
-        !ReadPose(file["rig_from_camera"])
-            .matrix()
-            .isApprox(calibration.rig_from_camera.matrix(), 1e-7) ||
-        !entries.isSeq() || entries.empty() || entries.size() > 1024)
-        throw std::runtime_error("Map version, calibration or capacity mismatch");
-    auto archive = std::make_shared<MapArchive>();
-    archive->profile_ = static_cast<std::string>(file["descriptor_profile"]);
-    // Hand-crafted maps predate injected features and keep the built-in detector.
-    // Learned profiles are matched only with the descriptors the caller supplies.
-    archive->legacy_ = archive->profile_.empty() || archive->profile_ == "orb1200" ||
-        archive->profile_ == "orb384";
-    if (!archive->legacy_ && archive->profile_ != kLearnedProfile)
-        throw std::runtime_error("Unsupported map descriptor profile");
-    archive->dimension_ = archive->legacy_ ? 32 : kLearnedDimension;
-    archive->views_.reserve(entries.size());
-    for (const auto& item : entries) {
-        MapArchive::StoredView view;
-        view.map_from_camera = ReadPose(item["map_from_camera"]);
-        item["points"] >> view.points;
-        item["descriptors"] >> view.descriptors;
-        if (!item["embedding"].empty()) {
-            cv::Mat embedding;
-            item["embedding"] >> embedding;
-            if (embedding.type() != CV_32F || embedding.total() != 512 ||
-                !embedding.isContinuous() || !cv::checkRange(embedding))
-                throw std::runtime_error("Invalid saved place embedding");
-            view.embedding.assign(
-                embedding.ptr<float>(), embedding.ptr<float>() + embedding.total());
-        }
-        if (view.points.rows < 20 || view.points.rows > 2400 || view.points.cols != 3 ||
-            view.points.type() != CV_32F || !cv::checkRange(view.points) ||
-            view.descriptors.type() != (archive->legacy_ ? CV_8U : CV_32F) ||
-            view.descriptors.cols != archive->dimension_ ||
-            view.descriptors.rows != view.points.rows)
-            throw std::runtime_error("Invalid saved landmark geometry");
-        archive->views_.push_back(std::move(view));
-    }
-    return archive;
+    const auto path = source / "map.bin";
+    return LoadMapBinary(path, revision, calibration);
 }
 
 SearchOutcome SearchArchive(const std::shared_ptr<const MapArchive>& archive,
-    const cv::Mat& rectified, const LocalFeatureSet& features, const MapCalibration& calibration,
+    const LocalFeatureSet& features, const MapCalibration& calibration,
     const std::optional<Eigen::Isometry3d>& prior, const Eigen::Vector3d& half_extent,
     std::chrono::steady_clock::time_point deadline, const std::vector<char>* allowed) {
     using Clock = std::chrono::steady_clock;
@@ -539,62 +366,34 @@ SearchOutcome SearchArchive(const std::shared_ptr<const MapArchive>& archive,
         outcome.error = "map archive unavailable";
         return outcome;
     }
-    const bool legacy = archive->legacy_;
-    const int dimension = archive->dimension_;
+    constexpr int dimension = kLearnedDimension;
     std::vector<cv::KeyPoint> query;
     cv::Mat descriptor;
     const auto timing_begin = Clock::now();
     const bool timing = std::getenv("SPACEMIT_VSLAM_SEARCH_TIMING") != nullptr;
-    // A caller that injects features expects them to be matched. Hand-crafted maps
-    // cannot use them, so say so instead of silently detecting its own descriptors.
-    if (legacy && (!features.features.empty() || !features.profile.empty())) {
-        outcome.error = "injected features require a learned descriptor profile";
+    if (features.profile != archive->profile_) {
+        outcome.error = "query descriptor profile mismatch";
         return outcome;
     }
-    if (legacy) {
-        auto detector = cv::ORB::create(archive->profile_ == "orb1200" ? 1200 : 576, 1.2F, 8,
-            archive->profile_ == "orb1200" ? 19 : 31, 0, 2, cv::ORB::HARRIS_SCORE, 31,
-            archive->profile_ == "orb1200" ? 12 : 20);
-        detector->detectAndCompute(rectified, cv::noArray(), query, descriptor);
-    } else {
-        if (features.profile != archive->profile_) {
-            outcome.error = "query descriptor profile mismatch";
-            return outcome;
-        }
-        if (features.features.size() < 20) {
-            outcome.error = "too few query features";
-            return outcome;
-        }
-        descriptor = cv::Mat(static_cast<int>(features.features.size()), dimension, CV_32F);
-        query.reserve(features.features.size());
-        for (std::size_t index = 0; index < features.features.size(); ++index) {
-            const auto& feature = features.features[index];
-            if (feature.descriptor.size() != static_cast<std::size_t>(dimension) ||
-                !std::isfinite(feature.pixel[0]) || !std::isfinite(feature.pixel[1])) {
-                outcome.error = "invalid query feature";
-                return outcome;
-            }
-            std::copy(feature.descriptor.begin(), feature.descriptor.end(),
-                descriptor.ptr<float>(static_cast<int>(index)));
-            query.emplace_back(cv::Point2f(feature.pixel[0], feature.pixel[1]), 1.0F);
-        }
-    }
-    if (descriptor.rows < 20) {
-        outcome.error = "too few query descriptors";
+    if (features.features.size() < 20) {
+        outcome.error = "too few query features";
         return outcome;
     }
-    const auto timing_orb_done = Clock::now();
-    const double ratio = legacy ? 0.75 : kLearnedRatio;
-    // Views are scanned serially on purpose. Matching already runs on OpenCV's own
-    // worker pool, so adding an outer pool oversubscribes the cores and makes the scan
-    // slower, not faster: measured 1.67 s serial versus a stall at eight workers on the
-    // target board. Latency is bought by scanning fewer views (a supplied prior), not
-    // by adding threads.
-    // Hand-crafted descriptors stay on the generic matcher: Hamming distance has no
-    // product form. Learned descriptors take the dense-product path below.
-    cv::BFMatcher matcher(cv::NORM_HAMMING);
-    if (!legacy && !descriptor.isContinuous())
-        descriptor = descriptor.clone();
+    descriptor = cv::Mat(static_cast<int>(features.features.size()), dimension, CV_32F);
+    query.reserve(features.features.size());
+    for (std::size_t index = 0; index < features.features.size(); ++index) {
+        const auto& feature = features.features[index];
+        if (feature.descriptor.size() != static_cast<std::size_t>(dimension) ||
+            !std::isfinite(feature.pixel[0]) || !std::isfinite(feature.pixel[1])) {
+            outcome.error = "invalid query feature";
+            return outcome;
+        }
+        std::copy(feature.descriptor.begin(), feature.descriptor.end(),
+            descriptor.ptr<float>(static_cast<int>(index)));
+        query.emplace_back(cv::Point2f(feature.pixel[0], feature.pixel[1]), 1.0F);
+    }
+    const auto timing_features_done = Clock::now();
+    constexpr double ratio = kLearnedRatio;
     // Reused across views so a dense map does not pay an allocation per view.
     std::vector<float> distance_scratch;
     std::vector<View> candidates;
@@ -619,29 +418,16 @@ SearchOutcome SearchArchive(const std::shared_ptr<const MapArchive>& archive,
         ++scanned;
         view.points = stored.points;
         view.descriptors = stored.descriptors;
-        if (legacy) {
-            std::vector<std::vector<cv::DMatch>> forward, reverse;
-            matcher.knnMatch(view.descriptors, descriptor, forward, 2);
-            matcher.knnMatch(descriptor, view.descriptors, reverse, 2);
-            for (const auto& pair : forward)
-                if (pair.size() == 2 && pair[0].distance < 64 &&
-                    pair[0].distance < ratio * pair[1].distance &&
-                    !reverse[pair[0].trainIdx].empty() &&
-                    reverse[pair[0].trainIdx][0].trainIdx == pair[0].queryIdx &&
-                    view.points.at<float>(pair[0].queryIdx, 2) > 0.15F)
-                    view.matches.push_back(pair[0]);
-        } else {
-            if (!view.descriptors.isContinuous())
-                view.descriptors = view.descriptors.clone();
-            const auto matched =
-                MatchDescriptors(descriptor.ptr<float>(), static_cast<std::size_t>(descriptor.rows),
-                    view.descriptors.ptr<float>(), static_cast<std::size_t>(view.descriptors.rows),
-                    static_cast<std::size_t>(dimension), ratio, distance_scratch);
-            for (const auto& pair : matched)
-                if (view.points.at<float>(pair.view_index, 2) > 0.15F)
-                    view.matches.emplace_back(static_cast<int>(pair.view_index),
-                        static_cast<int>(pair.query_index), pair.distance);
-        }
+        if (!view.descriptors.isContinuous())
+            view.descriptors = view.descriptors.clone();
+        const auto matched =
+            MatchDescriptors(descriptor.ptr<float>(), static_cast<std::size_t>(descriptor.rows),
+                view.descriptors.ptr<float>(), static_cast<std::size_t>(view.descriptors.rows),
+                static_cast<std::size_t>(dimension), ratio, distance_scratch);
+        for (const auto& pair : matched)
+            if (view.points.at<float>(pair.view_index, 2) > 0.15F)
+                view.matches.emplace_back(static_cast<int>(pair.view_index),
+                    static_cast<int>(pair.query_index), pair.distance);
         if (view.matches.size() >= 20)
             candidates.push_back(std::move(view));
     }
@@ -755,11 +541,11 @@ SearchOutcome SearchArchive(const std::shared_ptr<const MapArchive>& archive,
             return std::chrono::duration<double, std::milli>(second - first).count();
         };
         std::fprintf(stderr,
-            "search_timing views=%zu scanned=%zu candidates=%zu clusters=%zu orb_ms=%.1f "
+            "search_timing views=%zu scanned=%zu candidates=%zu clusters=%zu features_ms=%.1f "
             "scan_ms=%.1f "
             "verify_ms=%.1f total_ms=%.1f\n",
             archive->views_.size(), scanned, candidates.size(), clusters.size(),
-            ms(timing_begin, timing_orb_done), ms(timing_orb_done, timing_scan_done),
+            ms(timing_begin, timing_features_done), ms(timing_features_done, timing_scan_done),
             ms(timing_scan_done, timing_verify_done), ms(timing_begin, Clock::now()));
     }
     if (!best) {
@@ -802,10 +588,10 @@ std::vector<char> ShortlistByEmbedding(const std::shared_ptr<const MapArchive>& 
 }
 
 SearchOutcome SearchMap(const std::filesystem::path& source, const std::string& revision,
-    const MapCalibration& calibration, const cv::Mat& rectified, const LocalFeatureSet& features,
+    const MapCalibration& calibration, const LocalFeatureSet& features,
     const std::optional<Eigen::Isometry3d>& prior, const Eigen::Vector3d& half_extent,
     std::chrono::steady_clock::time_point deadline) {
-    return SearchArchive(LoadMap(source, revision, calibration), rectified, features, calibration,
+    return SearchArchive(LoadMap(source, revision, calibration), features, calibration,
         prior, half_extent, deadline);
 }
 

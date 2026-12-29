@@ -9,6 +9,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -18,9 +19,9 @@
 
 namespace vio {
 
-// One learned landmark in the rectified left camera frame. The adapter reports the
-// pixel and the descriptor; depth comes from the LAS2 disparity of the same frame, so
-// a landmark is metric without a separate triangulation step.
+constexpr std::size_t kMinMapLandmarks = 30;
+
+// ALIKED pixels are rectified. Only mapping requests triangulate metric depth.
 struct LearnedFeature {
     std::array<float, 2> pixel{};
     std::array<float, 128> descriptor{};
@@ -34,14 +35,12 @@ struct LearnedFeatureSet {
     std::vector<LearnedFeature> features;
 };
 
-// Client for the ALIKED/LAS2 stereo adapter. The adapter is a separate process that
-// keeps both networks loaded, so one instance serves many frames; spawning per frame
-// would pay the model load every time.
+// Reuse one model process across frames. Stereo depth is computed only for mapping.
 class AlikedAdapter {
 public:
     // Declared by every artifact this client can consume.
     static const char* GetProfile();
-    // Resolves the adapter, ALIKED and LAS2 paths from a model manifest.
+    // Resolve the inference executable, ALIKED and LAS2 models from one manifest.
     static std::unique_ptr<AlikedAdapter> FromManifest(const std::string& manifest);
 
     AlikedAdapter(
@@ -54,9 +53,8 @@ public:
     AlikedAdapter(const AlikedAdapter&) = delete;
     AlikedAdapter& operator=(const AlikedAdapter&) = delete;
 
-    // Both images must already be rectified, equal-intrinsic and single channel.
-    // require_depth=false tells the adapter the caller only needs pixel+descriptor, so it
-    // may skip the stereo pass and the disparity gate that exists to keep depth valid.
+    // Mapping requires rectified grayscale images, 3x3 double intrinsics and a metric baseline.
+    // Queries set require_depth=false to use just the rectified left image for ALIKED.
     // Transport failures throw and retire the helper. A partial frame cannot be resumed.
     LearnedFeatureSet Extract(std::int64_t stamp_ns, const cv::Mat& left, const cv::Mat& right,
         const cv::Mat& camera_k, double baseline_m, bool require_depth = true);
