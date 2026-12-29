@@ -189,6 +189,9 @@ target_link_libraries(my_app PRIVATE spacemit_vslam::spacemit_vslam)
 30 个深度有效的 ALIKED 特征点。若点数不足，请继续采集后用原路径重试。
 已成功保存的地图不会被覆盖。
 
+重定位需要由 CosPlace 和 ALIKED 生成的 `map.bin`。只有 `map.yaml` 或旧版二进制描述子的
+地图无法直接加载。请用原始双目录像和对应标定在新目录重建地图，再将重定位指向新目录。
+
 启用建图后，可将 `Options::mapping.telemetry_directory` 设为诊断日志根目录。
 会话启动和每次重置都会创建独立的 `run_*` 子目录，保留之前的事件、统计和关键帧轨迹。
 重置会改变跟踪坐标系。在新坐标系产生首个有效位姿前，请等待跟踪恢复。
