@@ -1111,8 +1111,8 @@ OnlineResult OnlineEstimator::Advance(
         // survive. Reserved measurements never enter the outgoing prior.
         static const bool kSplitGeneration = [] {
             const auto* vio_split_generation_setting = std::getenv("VIO_SPLIT_GENERATION");
-            return !vio_split_generation_setting ||
-                (vio_split_generation_setting[0] == '1' && !vio_split_generation_setting[1]);
+            return vio_split_generation_setting && vio_split_generation_setting[0] == '1' &&
+                !vio_split_generation_setting[1];
         }();
         if (kSplitGeneration && !options_.line_factors && frame.tracks.size() >= 96 &&
             window_.states.size() == options_.window_states && point_ids_.size() >= 96) {

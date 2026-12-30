@@ -19,7 +19,7 @@
 
 namespace vio {
 
-constexpr std::size_t kMinMapLandmarks = 30;
+constexpr std::size_t kMinMapLandmarks = 20;
 
 // ALIKED pixels are rectified. Only mapping requests triangulate metric depth.
 struct LearnedFeature {

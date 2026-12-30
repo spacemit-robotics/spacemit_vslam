@@ -15,7 +15,9 @@
 #include <vector>
 #include <opencv2/imgproc.hpp>
 #include <onnxruntime_cxx_api.h>
+#ifdef SPACEMIT_VSLAM_USE_SPACEMIT_EP
 #include <spacemit_ort_env.h>
+#endif
 #include <unistd.h>
 
 namespace {
@@ -50,11 +52,12 @@ void WriteResponse(FILE* out, const void* src, std::size_t bytes) {
         throw std::runtime_error("failed writing inference output");
 }
 
-std::vector<float> AlikedTensor(const cv::Mat& image) {
+// ALIKED consumes unit intensities. The LAS2 tensor export takes unnormalized
+// float pixels and applies its own normalization inside the graph.
+std::vector<float> Tensor(const cv::Mat& image, cv::Size size, bool normalized) {
     cv::Mat resized, single;
-    image.convertTo(single, CV_32F);
-    cv::resize(single, resized, {512, 512}, 0, 0, cv::INTER_LINEAR);
-    resized /= 255.0F;
+    image.convertTo(single, CV_32F, normalized ? 1.0 / 255 : 1.0);
+    cv::resize(single, resized, size, 0, 0, normalized ? cv::INTER_LINEAR : cv::INTER_AREA);
     const auto count = resized.total();
     std::vector<float> result(3 * count);
     for (int channel = 0; channel < 3; ++channel)
@@ -62,41 +65,39 @@ std::vector<float> AlikedTensor(const cv::Mat& image) {
     return result;
 }
 
-// The deployed LAS2 graph uses normalized RGB, channel-first FP16 inputs and
-// horizontal disparity in model pixels. Keep query-only sessions free of LAS2 workers.
+// Query-only runs do not need a stereo worker. Reject the DMA graph explicitly
+// before sending it tensors that follow a different type and normalization contract.
 void InferDisparity(Ort::Session& matcher, Ort::Env& env, const Ort::SessionOptions& options,
     const char* model, const cv::Mat& left, const cv::Mat& right, std::vector<float>& disparity) {
-    if (!matcher)
-        matcher = Ort::Session(env, model, options);
-    constexpr std::array<float, 3> kMean{0.485F, 0.456F, 0.406F};
-    constexpr std::array<float, 3> kStdDev{0.229F, 0.224F, 0.225F};
     constexpr std::array<int64_t, 4> kShape{1, 3, kStereoHeight, kStereoWidth};
+    if (!matcher) {
+        matcher = Ort::Session(env, model, options);
+        for (std::size_t eye = 0; eye < 2; ++eye) {
+            const auto input = matcher.GetInputTypeInfo(eye);
+            const auto tensor = input.GetTensorTypeAndShapeInfo();
+            if (tensor.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+                tensor.GetShape() != std::vector<int64_t>(kShape.begin(), kShape.end()))
+                throw std::runtime_error("ALIKED requires the float32 LAS2 tensor model");
+        }
+    }
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    std::array<std::vector<Ort::Float16_t>, 2> buffers;
+    const cv::Size size(kStereoWidth, kStereoHeight);
+    std::array<std::vector<float>, 2> buffers{
+        Tensor(left, size, false), Tensor(right, size, false)};
     std::array<Ort::Value, 2> inputs{Ort::Value{nullptr}, Ort::Value{nullptr}};
     for (std::size_t eye = 0; eye < inputs.size(); ++eye) {
-        cv::Mat single, resized;
-        (eye == 0 ? left : right).convertTo(single, CV_32F);
-        cv::resize(single, resized, {kStereoWidth, kStereoHeight}, 0, 0, cv::INTER_AREA);
-        const auto* values = resized.ptr<float>();
         auto& buffer = buffers[eye];
-        buffer.reserve(kMean.size() * kDisparityCount);
-        for (std::size_t c = 0; c < kMean.size(); ++c)
-            for (int i = 0; i < kDisparityCount; ++i)
-                buffer.emplace_back((values[i] / 255.0F - kMean[c]) / kStdDev[c]);
-        inputs[eye] = Ort::Value::CreateTensor<Ort::Float16_t>(
+        inputs[eye] = Ort::Value::CreateTensor<float>(
             memory, buffer.data(), buffer.size(), kShape.data(), kShape.size());
     }
     const char* names[] = {"left", "right"};
     const char* outputs[] = {"disp"};
     auto result = matcher.Run(Ort::RunOptions{}, names, inputs.data(), inputs.size(), outputs, 1);
     const auto info = result.front().GetTensorTypeAndShapeInfo();
-    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ||
+    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
         info.GetShape() != std::vector<int64_t>{1, 1, kStereoHeight, kStereoWidth})
         throw std::runtime_error("LAS2 disparity type or geometry mismatch");
-    const auto* depth = result.front().GetTensorData<Ort::Float16_t>();
-    std::transform(depth, depth + kDisparityCount, disparity.begin(),
-        [](Ort::Float16_t value) { return value.ToFloat(); });
+    std::copy_n(result.front().GetTensorData<float>(), kDisparityCount, disparity.begin());
 }
 
 }  // namespace
@@ -114,10 +115,12 @@ int main(int argc, char** argv) {
         Ort::SessionOptions options;
         options.SetIntraOpNumThreads(GetAlikedThreads());
         options.SetInterOpNumThreads(1);
+#ifdef SPACEMIT_VSLAM_USE_SPACEMIT_EP
         const auto status = Ort::SessionOptionsSpaceMITEnvInit(options);
         if (!status.IsOK())
             throw std::runtime_error(
                 "SpaceMIT EP initialization failed: " + status.GetErrorMessage());
+#endif
         Ort::Session session(env, argv[1], options);
         Ort::AllocatorWithDefaultOptions allocator;
         auto name = session.GetInputNameAllocated(0, allocator);
@@ -141,7 +144,7 @@ int main(int argc, char** argv) {
             cv::Mat left(size[1], size[0], CV_8U), right(left.size(), CV_8U);
             ReadRequest(left.data, left.total());
             ReadRequest(right.data, right.total());
-            auto rgb = AlikedTensor(left);
+            auto rgb = Tensor(left, {512, 512}, true);
             auto input =
                 Ort::Value::CreateTensor<float>(memory, rgb.data(), rgb.size(), shape.data(), 4);
             auto features = session.Run(Ort::RunOptions{}, &input_name, &input, 1, outputs, 3);

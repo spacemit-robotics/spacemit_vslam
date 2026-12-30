@@ -41,10 +41,13 @@ struct SearchOutcome {
 class MapArchive;
 // Identity of one on-disk artifact; a changed key means the archive is stale.
 std::string MapArchiveKey(const std::filesystem::path& source, const std::string& revision);
+// True when the saved map stores learned descriptors, so a query must supply features
+// in the same profile instead of deriving its own hand-crafted ones.
+bool IsLearnedArchive(const std::shared_ptr<const MapArchive>& archive);
 std::shared_ptr<const MapArchive> LoadMap(const std::filesystem::path& source,
     const std::string& revision, const MapCalibration& calibration);
 SearchOutcome SearchArchive(const std::shared_ptr<const MapArchive>& archive,
-    const LocalFeatureSet& features, const MapCalibration& calibration,
+    const cv::Mat& rectified, const LocalFeatureSet& features, const MapCalibration& calibration,
     const std::optional<Eigen::Isometry3d>& prior, const Eigen::Vector3d& half_extent,
     std::chrono::steady_clock::time_point deadline, const std::vector<char>* allowed = nullptr);
 
@@ -54,7 +57,7 @@ std::vector<char> ShortlistByEmbedding(const std::shared_ptr<const MapArchive>& 
     const std::vector<float>& query_embedding, std::size_t top_k);
 
 SearchOutcome SearchMap(const std::filesystem::path& source, const std::string& revision,
-    const MapCalibration& calibration, const LocalFeatureSet& features,
+    const MapCalibration& calibration, const cv::Mat& rectified, const LocalFeatureSet& features,
     const std::optional<Eigen::Isometry3d>& prior, const Eigen::Vector3d& half_extent,
     std::chrono::steady_clock::time_point deadline);
 

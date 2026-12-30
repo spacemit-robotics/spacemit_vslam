@@ -266,7 +266,7 @@ void CheckInertialFusion() {
     bool saw_current_state = false;
     int current_state_run = 0;
     const char* async_setting = std::getenv("VIO_SDK_ASYNC_INITIALIZATION");
-    const bool asynchronous = !async_setting || std::string_view(async_setting) == "1";
+    const bool asynchronous = async_setting && std::string_view(async_setting) == "1";
     const int frame_limit = asynchronous ? 140 : 30;
     auto pace = [&] {
         if (asynchronous)
@@ -960,6 +960,58 @@ void CheckResetPose(bool automatic) {
         "Reset reused a fallback pose from a different tracking reference");
 }
 
+void CheckNativeTrajectoryExport() {
+    namespace fs = std::filesystem;
+    const auto root = fs::current_path() / ("sdk-trajectory-" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(fs::create_directory(root), "Cannot reserve a trajectory test directory");
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() {
+            std::error_code ignored;
+            fs::remove_all(root, ignored);
+        }
+    } cleanup{root};
+    const auto graph = root / "pose_graph";
+    sl::Options options;
+    options.mapping.enabled = true;
+    options.mapping.asynchronous = false;
+    options.asynchronous_keyframes = false;
+    options.mapping.trajectory_limit = 1;
+    options.mapping.telemetry_directory = graph.string();
+    // Legacy caller settings cannot enable descriptor extraction during pose estimation.
+    options.mapping.loop_verify_learned = true;
+    options.mapping.learned_feature_manifest = (root / "missing.json").string();
+    sl::Session mapping(MakeRig(), options, sl::MapOutput::kTrajectoryOnly);
+    const StereoInput input;
+    constexpr std::int64_t kStartNs = 4878601073123LL;
+    constexpr std::int64_t kPeriodNs = 100000000LL;
+    for (int frame = 0; frame < 14; ++frame)
+        mapping.Process(input.GetImages(kStartNs + frame * kPeriodNs));
+    std::vector<std::int64_t> admitted;
+    const auto poses = mapping.FinalizeTrajectory(&admitted);
+    Require(poses.size() >= 2 && poses.size() == admitted.size() &&
+                mapping.GetTrajectory().size() == 1,
+            "Final trajectory was truncated to the display history");
+    for (std::size_t i = 0; i < poses.size(); ++i)
+        Require(poses[i].timestamp_ns == admitted[i] &&
+                    (admitted[i] - kStartNs) % kPeriodNs == 0,
+                "Native export changed the exposure time");
+    Require(fs::is_regular_file(graph / "keyframes_map.tum") &&
+                fs::is_regular_file(graph / "summary.json") && !fs::exists(graph / "map.bin"),
+            "Trajectory export did not finish independently of the localization archive");
+    sl::Session builder(MakeRig());
+    RequireThrows<std::logic_error>([&] { builder.FinalizeTrajectory(); });
+    RequireThrows<std::logic_error>([&] {
+        mapping.BuildLocalizationMap({(root / "archive").string()}, poses,
+            [&](std::int64_t stamp) { return input.GetImages(stamp); });
+    });
+    RequireThrows<std::invalid_argument>([&] {
+        builder.BuildLocalizationMap({graph.string()}, poses,
+            [&](std::int64_t stamp) { return input.GetImages(stamp); });
+    });
+}
+
 void CheckTelemetryReset() {
     namespace fs = std::filesystem;
     auto directory = (fs::temp_directory_path() / "vslam_test_XXXXXX").string();
@@ -1009,6 +1061,56 @@ void CheckMappingIsNotPublishedLocalization() {
     }
     session.Reset();
     Require(!session.GetStatus().global_reference_valid, "Reset retained a global reference");
+}
+
+// Online snapshots must still support a complete ORB save and query without ONNX.
+void CheckOrbSnapshot() {
+    namespace fs = std::filesystem;
+    const auto path = fs::current_path() /
+        ("sdk-map-round-trip-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+
+    struct Cleanup {
+        fs::path path;
+
+        ~Cleanup() {
+            std::error_code ignored;
+            fs::remove(path / "map.yaml", ignored);
+            fs::remove(path / ".pending.yaml", ignored);
+            fs::remove(path, ignored);
+        }
+    } cleanup{path};
+
+    sl::Options options;
+    options.mapping.enabled = true;
+    options.mapping.asynchronous = false;
+    sl::Session mapping(MakeRig(), options);
+    const StereoInput input;
+    for (int frame = 0; frame < 4; ++frame)
+        mapping.Process(input.GetImages(frame * 100000000LL));
+    std::promise<sl::SaveOutcome> saved;
+    const auto save_id = mapping.SaveMap(
+        {path.string()}, [&](sl::SaveOutcome result) { saved.set_value(std::move(result)); });
+    const auto map = saved.get_future().get();
+    if (map.status != sl::OperationStatus::kSucceeded)
+        throw std::runtime_error("Map save failed: " + map.error);
+    Require(save_id == map.task && !map.map.revision.empty() && !map.trajectory.empty(),
+        "Save did not produce a versioned map and trajectory");
+
+    sl::Session localization(MakeRig());
+    localization.Process(input.GetImages(100000000LL));
+    const auto observation = localization.CaptureObservation(input.GetImages(100000000LL));
+    std::promise<sl::LocalizationOutcome> fixed;
+    const auto query_id = localization.Relocalize({map.map, observation, {}, {}},
+        [&](sl::LocalizationOutcome result) { fixed.set_value(std::move(result)); });
+    const auto result = fixed.get_future().get();
+    if (result.status != sl::OperationStatus::kSucceeded)
+        throw std::runtime_error("Saved-map search failed: " + result.error);
+    Require(query_id == result.task && result.source_timestamp_ns == 100000000LL &&
+            result.session_id == localization.GetStatus().session_id &&
+            result.local_reset_id == localization.GetStatus().local_reset_id &&
+            result.map_from_body && result.map_from_tracking,
+        "Search did not return geometry in the observation's tracking reference");
 }
 
 void CheckTrajectoryWithoutModels() {
@@ -1096,6 +1198,10 @@ int main(int argc, char** argv) {
             CheckSparseFisheye();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--orb-snapshot") {
+            CheckOrbSnapshot();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--deferred-mapping") {
             CheckDeferredMapping();
             return 0;
@@ -1126,6 +1232,7 @@ int main(int argc, char** argv) {
         CheckResetPose(false);
         CheckResetPose(true);
         CheckTelemetryReset();
+        CheckNativeTrajectoryExport();
         // Keep the original full-window cadence assertions on the synchronous path.
         // No session or worker is alive while the process-local override is changed.
         const char* setting = std::getenv("VIO_ASYNC_KEYFRAMES");

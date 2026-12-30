@@ -57,12 +57,12 @@ int ServeFrame(const char* version) {
     if (mapping) {
         const int xs[] = {160, 400, 510};
         for (int i = 0; i < 3; ++i) {
-            payload[2 * i] = ((xs[i] + 0.5F) * 512 / kWidth - 0.5F) * 2 / 511 - 1;
-            payload[2 * i + 1] = (160.5F * 512 / kHeight - 0.5F) * 2 / 511 - 1;
+            payload[2 * i] = ((xs[i] + 0.5F) * 512 / kWidth - 0.5F) * 2 / 512 - 1;
+            payload[2 * i + 1] = (160.5F * 512 / kHeight - 0.5F) * 2 / 512 - 1;
             payload[1000 + i * 128 + i] = 2;
             payload[kScores + i] = 1;
         }
-        // LAS2 disagrees with LK on the first point and has no valid third measurement.
+        // LAS2 measures two different depths and rejects the third landmark.
         payload[kDisparity + 115 * 384 + 96] = 60.0F;
         payload[kDisparity + 115 * 384 + 240] = 3.0F;
         payload[kDisparity + 115 * 384 + 306] = -1.0F;
@@ -72,24 +72,19 @@ int ServeFrame(const char* version) {
     return std::cout.flush() ? 0 : 1;
 }
 
-// The right half has an exposure offset larger than the LK residual limit. Corresponding
-// patches retain their normalized correlation, so a valid LAS2 disparity can still supply Z.
+// These images contain no trackable patches. The only metric input is LAS2.
 void CheckStereoLandmarks(const char* executable) {
     vio::AlikedAdapter adapter(executable, "--helper", "stereo");
-    cv::Mat left(kHeight, kWidth, CV_8UC1);
-    cv::RNG(407).fill(left, cv::RNG::UNIFORM, 16, 96);
-    cv::Mat right = cv::Mat::zeros(left.size(), left.type());
-    left.colRange(5, kWidth).copyTo(right.colRange(0, kWidth - 5));
-    right.colRange(kWidth / 2, kWidth) += 120;
-    // The competing 100-pixel disparity also passes the patch check.
-    left(cv::Rect(154, 154, 13, 13)).copyTo(right(cv::Rect(54, 154, 13, 13)));
+    const cv::Mat left = cv::Mat::zeros(kHeight, kWidth, CV_8UC1);
+    const cv::Mat right = cv::Mat::zeros(left.size(), left.type());
     const cv::Mat k = (cv::Mat_<double>(3, 3) << 200, 0, 320, 0, 200, 200, 0, 0, 1);
     const auto landmarks = adapter.Extract(kStamp, left, right, k, 0.1);
     if (landmarks.features.size() != 2)
-        throw std::runtime_error("Expected one LK and one LAS2 landmark");
+        throw std::runtime_error("Expected two LAS2 landmarks");
+    constexpr float kExpectedDepth[] = {0.2F, 4.0F};
     for (std::size_t i = 0; i < 2; ++i) {
         const auto& feature = landmarks.features[i];
-        if (feature.descriptor[i] != 1.0F || std::abs(feature.depth_m - 4.0F) > 0.1F)
+        if (feature.descriptor[i] != 2.0F || std::abs(feature.depth_m - kExpectedDepth[i]) > 1e-5F)
             throw std::runtime_error("Incorrect stereo depth or descriptor association");
     }
 }
@@ -172,9 +167,8 @@ void CheckReaped(std::chrono::steady_clock::time_point start) {
         throw std::runtime_error("helper was not reaped");
 }
 
-// Only the first and last frames overlap. Crossing the live map limit must
-// preserve both endpoints, and the verified loop must reduce odometry drift.
-void CheckOfflineLoop() {
+// Identical localization features cannot create a loop without geometric observations.
+void CheckGeometricLoops() {
     vio::StereoCalibration raw;
     raw.width = kWidth;
     raw.height = kHeight;
@@ -187,22 +181,23 @@ void CheckOfflineLoop() {
     vio::WindowCamera camera;
     camera.intrinsics = {320, 320, 320, 200, 0.15};
     vio::GlobalBackendOptions options;
-    options.aliked_camera = std::make_shared<vio::WindowCamera>(camera);
+    options.retain_localization_snapshot = true;
     constexpr std::int64_t kSecond = 1000000000;
-    constexpr int kLast = 256;
-    options.build_view = [](std::int64_t stamp, const cv::Mat&, const cv::Mat&) {
-        vio::GlobalLocalizationView view;
-        if (stamp != 0 && stamp != kLast * kSecond)
-            return view;
-        view.embedding = {1.0F, 0.0F};
-        view.learned_descriptors.resize(64 * 128);
+    constexpr int kLast = 12;
+    int extractions = 0;
+    options.learned_features = [&](const cv::Mat&, const cv::Mat&) {
+        ++extractions;
+        vio::LearnedFeatureSet set;
         for (int i = 0; i < 64; ++i) {
-            view.learned_points.emplace_back((i % 8 - 3.5F) * 0.4F,
-                (i / 8 - 3.5F) * 0.3F, 2.2F + (i % 3) * 0.2F);
-            view.learned_descriptors[i * 128 + i] = 1;
+            vio::LearnedFeature feature;
+            feature.pixel = {160.0F + (i % 8) * 32.0F, 100.0F + (i / 8) * 24.0F};
+            feature.descriptor[i] = 1.0F;
+            feature.depth_m = 2.2F + (i % 3) * 0.2F;
+            set.features.push_back(feature);
         }
-        return view;
+        return set;
     };
+    options.place_embedding = [](const cv::Mat&) { return std::vector<float>{1.0F, 0.0F}; };
     vio::GlobalBackend backend(raw, camera, camera, "", options);
     const cv::Mat image = cv::Mat::zeros(kHeight, kWidth, CV_8UC1);
     for (int i = 0; i <= kLast; ++i) {
@@ -216,10 +211,9 @@ void CheckOfflineLoop() {
     backend.Stop();
     const auto stats = backend.GetStats();
     const auto poses = backend.GetTrajectory();
-    if (poses.size() != kLast + 1 || stats.aliked_pairs != 1 || stats.aliked_views != 2 ||
-        stats.verified_loops != 1 || stats.optimizations != 1 ||
-        std::abs(poses.back().position.x()) > 0.05)
-        throw std::runtime_error("ALIKED loop failed to correct the full pose graph");
+    if (poses.size() != kLast + 1 || extractions != kLast + 1 || stats.verified_loops != 0 ||
+        stats.optimizations != 1 || std::abs(poses.back().position.x() - 0.1) > 1e-5)
+        throw std::runtime_error("Localization descriptors altered the geometric trajectory");
 }
 
 void CheckTimeouts(const char* executable) {
@@ -262,7 +256,7 @@ int main(int argc, char** argv) {
         CheckHelperExit(argv[0], "VLF1");
         CheckHelperExit(argv[0], "VLF2");
         CheckStereoLandmarks(argv[0]);
-        CheckOfflineLoop();
+        CheckGeometricLoops();
         CheckTimeouts(argv[0]);
         return 0;
     } catch (const std::exception& error) {

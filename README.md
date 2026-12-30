@@ -14,6 +14,11 @@ cd components/slam/spacemit_vslam
 mm --with-deps -j2
 ```
 
+描述子匹配优先使用 OpenBLAS。K3 原生构建会检查 `/opt/openblas-spacemit`。
+交叉编译时可将 `OpenBLAS_DIR` 指向目标平台包含 `OpenBLASConfig.cmake` 的目录。
+配置输出中的 `Descriptor matching uses CBLAS` 表示头文件和矩阵乘法接口均已通过检测。
+部署时确保动态库加载器能找到配套的 `libopenblas.so.0`。未找到可用 CBLAS 时使用原生逐项匹配。
+
 默认安装目录为 SDK 根目录下的 `output/staging`。K3 构建会生成以下文件。
 
 | 相对路径 | 用途 |
@@ -26,18 +31,18 @@ mm --with-deps -j2
 ## 下载和配置模型（可选）
 
 仅跟踪和优化轨迹时无需 ONNX 模型，可以跳过本节。
-使用 CosPlace 和 ALIKED 建图或重定位时，请在运行前用启动应用的账号从 SpacemiT 模型库
+使用 CosPlace 和 ALIKED 建库或重定位时，请在运行前用启动应用的账号
 单独下载以下文件。使用已有地图时，模型版本须与建图时一致。
 
 表中的保存路径均相对于 `~/.cache/models/vision/`。
 
 | 模型下载 | 保存路径 | 用途 |
 | --- | --- | --- |
-| [LAS2][las2] | `LAS2_M_288x384.fp16.onnx` | 为未通过双目 LK 匹配的 ALIKED 点补充视差 |
+| [LAS2][las2] | `las2_tensor/LAS2_M_288x384.fp16.onnx` | 为建库时的 ALIKED 关键点提供双目视差 |
 | [CosPlace][cosplace] | `cosplace/cosplace_resnet50_512.q.onnx` | 检索候选场景 |
 | [ALIKED][aliked] | `aliked/aliked-np_fp16.func.onnx` | 提取局部特征（500 个关键点） |
 
-[las2]: https://archive.spacemit.com/spacemit-ai/model_zoo/vision/stereo_depth/LAS2_M_288x384.fp16.onnx
+[las2]: https://raw.githubusercontent.com/spacemit-robotics/perception/5cfa1ace513a922cdec83bb426194b32926542f7/stereo_matching/model/LAS2_M_288x384.fp16.onnx
 [cosplace]: https://archive.spacemit.com/spacemit-ai/model_zoo/vision/cosplace/cosplace_resnet50_512.q.onnx
 [aliked]: https://archive.spacemit.com/spacemit-ai/model_zoo/vision/aliked/aliked-np_fp16.func.onnx
 
@@ -46,17 +51,19 @@ mm --with-deps -j2
 ```bash
 models="$HOME/.cache/models/vision"
 url="https://archive.spacemit.com/spacemit-ai/model_zoo/vision"
-wget -nc -P "$models" "$url/stereo_depth/LAS2_M_288x384.fp16.onnx"
+tensor_url="https://raw.githubusercontent.com/spacemit-robotics/perception/5cfa1ace513a922cdec83bb426194b32926542f7/stereo_matching/model"
+wget -nc -P "$models/las2_tensor" "$tensor_url/LAS2_M_288x384.fp16.onnx"
 wget -nc -P "$models/cosplace" "$url/cosplace/cosplace_resnet50_512.q.onnx"
 wget -nc -P "$models/aliked" "$url/aliked/aliked-np_fp16.func.onnx"
 ```
 
-`vio_aliked_las2` 使用 ExternalStereo 导出的 LAS2，按 RGB 各通道的均值和标准差
-归一化。建图前请核对模型 SHA-256，避免混用同名的 tensor demo 模型。
+`vio_aliked_las2` 建库时使用张量版 LAS2。输入为 0 到 255 的 RGB 浮点张量，
+模型内置归一化。ROS 深度节点使用另一份同名 ExternalStereo 模型，保留在模型根目录。
+建库前核对张量模型的 SHA-256，并将旧清单中的 `las2` 改为下面的路径。
 
 ```bash
-sha256sum "$models/LAS2_M_288x384.fp16.onnx"
-# aa4f22f0f2433dc317ae3fa028549b9e228200c117d95121e19cfa0f1615145a
+sha256sum "$models/las2_tensor/LAS2_M_288x384.fp16.onnx"
+# daef9f5c3e2181116bde4d045dcb8338fe519fc46ec5e82fc41961d590c3ba9a
 ```
 
 ### 配置模型路径
@@ -85,13 +92,13 @@ elif [[ ! -e "$models/aliked/aliked_manifest.json" ]]; then
 {
     "executable": "$PREFIX/bin/vio_aliked_las2",
     "aliked": "aliked-np_fp16.func.onnx",
-    "las2": "../LAS2_M_288x384.fp16.onnx"
+    "las2": "../las2_tensor/LAS2_M_288x384.fp16.onnx"
 }
 EOF
 fi
 ```
 
-启动应用前在同一终端中指定路径。VSLAM 不会自动扫描 SDK 模型缓存目录。
+使用模型缓存目录时，启动应用前在同一终端中指定路径。
 
 ```bash
 models="$HOME/.cache/models/vision"
@@ -129,11 +136,11 @@ RISC-V 构建默认启用 `VIO_LK_RVV`。设置 `-DVIO_LK_COMPACT_BACKWARD=ON` �
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| `SPACEMIT_VSLAM_DETECTOR` | `fast` | 采用 FAST 网格选点，设为 `gftt` 可切换检测器 |
-| `SPACEMIT_VSLAM_MAX_FEATURES` | `384` | 单帧特征点上限，允许 128 到 1024 |
+| `SPACEMIT_VSLAM_DETECTOR` | `fast` | 采用 FAST-9 网格选点，设为 `gftt` 可切换检测器 |
+| `SPACEMIT_VSLAM_MAX_FEATURES` | `192` | 单帧特征点上限，允许 128 到 1024 |
 | `SPACEMIT_VSLAM_SPARSE_FISHEYE` | `1` | 双等距鱼眼且不开线特征时，按点去畸变 |
-| `VIO_SDK_IMU_TAIL_LIMIT_MS` | `30` | 图像时间戳与最后一个 IMU 样本之间允许的最大尾差，单位毫秒 |
-| `VIO_SDK_ASYNC_INITIALIZATION` | `1` | 异步执行惯性初始化 |
+| `VIO_SDK_IMU_TAIL_LIMIT_MS` | 按采样率计算 | 默认容许 1.5 个 IMU 采样周期，限制在 12 到 50 毫秒之间 |
+| `VIO_SDK_ASYNC_INITIALIZATION` | `0` | 异步执行惯性初始化 |
 | `VIO_ASYNC_KEYFRAMES` | `1` | 启用异步关键帧优化 |
 | `SPACEMIT_VSLAM_KEYFRAME_DISPLACEMENT_PX` | `20` | 触发关键帧的位移阈值，允许 5 到 200 像素 |
 | `SPACEMIT_VSLAM_LK_ITERATIONS` | `30` | 单层光流迭代上限，允许 1 到 30 |
@@ -142,9 +149,13 @@ RISC-V 构建默认启用 `VIO_LK_RVV`。设置 `-DVIO_LK_COMPACT_BACKWARD=ON` �
 | `VIO_RECOVER_BEFORE_RESET` | `1` | IMU 连续且跟踪超时时，在重置前尝试强制关键帧 |
 | `VIO_RECAPTURE_KEYFRAME` | `1` | 强制关键帧的时序跟踪失败时，尝试从当前双目重建特征 |
 | `VIO_MAX_INERTIAL_ONLY_MS` | `1000` | 仅靠惯性传播的时间窗口，允许 1000 到 10000 毫秒 |
-| `VIO_SDK_AP3P` | `1` | 满足求解条件时使用 AP3P |
-| `VIO_SPLIT_GENERATION` | `1` | 对满足条件的滑窗分批更新地标 |
+| `VIO_SDK_AP3P` | `0` | 满足求解条件时使用 AP3P |
+| `VIO_SPLIT_GENERATION` | `0` | 对满足条件的滑窗分批更新地标 |
 | `OPENBLAS_NUM_THREADS` | `1` | 未指定时限制 BLAS 线程数 |
+
+默认关键帧间隔为 7 帧，跟踪支持不足时可提前触发。初始化后满滑窗最多迭代 6 次。
+升级已有构建目录时检查 CMake 缓存中的 `SPACEMIT_VSLAM_KEYFRAME_INTERVAL` 和
+`SPACEMIT_VSLAM_FULL_WINDOW_MAX_ITERATIONS`，旧缓存会保留原来的值。
 
 关闭 `Options::asynchronous_processing` 会同时禁用异步初始化和异步关键帧。
 异步双目关键帧通过估计器校验后，建图后端按该帧的原始时间戳、图像和立体观测入图。
@@ -185,15 +196,27 @@ target_link_libraries(my_app PRIVATE spacemit_vslam::spacemit_vslam)
    以及会话和重置编号，再使用返回的位姿。
 
 同一会话一次只接受一个地图任务。回调中请勿重入或销毁当前会话。
-保存时请指定尚不存在的目标目录。使用 ALIKED 建图时，至少需要一个视图包含
-30 个深度有效的 ALIKED 特征点。若点数不足，请继续采集后用原路径重试。
-已成功保存的地图不会被覆盖。
+保存时请指定尚不存在的目标目录。学习特征地图至少需要一个视图包含 20 个有效三维点。
+`SaveMap()` 保存当前在线快照，学习特征使用 `map.bin`。原生 ORB 快照使用 `map.yaml`。
+地图加载时校验相机内参、外参和描述子类型。更换矫正方式或模型后应在新目录重新建库。
 
-重定位需要由 CosPlace 和 ALIKED 生成的 `map.bin`。只有 `map.yaml` 或旧版二进制描述子的
-地图无法直接加载。请用原始双目录像和对应标定在新目录重建地图，再将重定位指向新目录。
+## 从整段录像导出最终轨迹
 
-启用建图后，可将 `Options::mapping.telemetry_directory` 设为诊断日志根目录。
-会话启动和每次重置都会创建独立的 `run_*` 子目录，保留之前的事件、统计和关键帧轨迹。
-重置会改变跟踪坐标系。在新坐标系产生首个有效位姿前，请等待跟踪恢复。
+1. 在离线进程设置 `SPACEMIT_VSLAM_DETECTOR=gftt` 和 `SPACEMIT_VSLAM_MAX_FEATURES=512`。
+   设 `options.mapping.enabled = true`、`options.mapping.asynchronous = false` 和
+   `options.asynchronous_keyframes = false`。将 `options.mapping.telemetry_directory`
+   指向尚不存在的 `visual/pose_graph` 目录。
+2. 创建 `Session(rig, options, MapOutput::kTrajectoryOnly)`，按曝光顺序输入 IMU 和双目帧。
+   后端从地标体素和视锥选候选，用图像块匹配和 PnP 验证回环，再优化位姿图。
+   此过程无需模型。兼容字段 `loop_verify_learned` 不参与计算。
+3. 末帧后调用 `FinalizeTrajectory(&admitted_stamps_ns)`，等待最终优化和导出完成。
+   返回值为保留的 rig 位姿，时间戳列表包括后续被裁剪的关键帧。原生文件
+   `keyframes_map.tum` 记录 IMU 位姿，SDK 已转换到 rig。不要重复应用 IMU 外参。
+4. 由 ROS 用最终锚点校正逐帧位姿，保存轨迹后再选择建库曝光。另建关闭 mapping 的会话，
+   配置模型，用 `BuildLocalizationMap()` 按固定的视觉坐标系位姿和对应双目图像写库。
+   点云和规划图使用同一条轨迹的重力对齐结果。导航加载已有地图时沿用实时跟踪默认值。
+
+在线快照模式将诊断信息保存在 `telemetry_directory/run_*`。重置会启用新目录和新坐标系。
+离线轨迹模式直接占用指定目录，一次回放使用一个新路径。
 
 许可证及第三方说明见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。

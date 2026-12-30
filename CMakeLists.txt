@@ -64,6 +64,49 @@ target_compile_features(vio_algorithm PUBLIC cxx_std_17)
 target_include_directories(vio_algorithm PUBLIC src ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(vio_algorithm PUBLIC Eigen3::Eigen ${OpenCV_LIBS} Threads::Threads)
 
+option(VIO_USE_PACKED_SCHUR "Accumulate landmark Schur updates in contiguous pose blocks" ON)
+if(VIO_USE_PACKED_SCHUR)
+    target_compile_definitions(vio_algorithm PRIVATE VIO_WINDOW_PACKED_UPDATE=1)
+endif()
+
+# The K3 vendor package supplies cblas.h outside the default sysroot include paths.
+find_package(OpenBLAS QUIET CONFIG PATHS /opt/openblas-spacemit)
+if(TARGET OpenBLAS::OpenBLAS)
+    set(vio_blas OpenBLAS::OpenBLAS)
+elseif(OpenBLAS_FOUND)
+    set(vio_blas ${OpenBLAS_LIBRARIES})
+else()
+    find_package(BLAS QUIET)
+    if(BLAS_FOUND)
+        set(vio_blas BLAS::BLAS)
+    endif()
+endif()
+if(vio_blas)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES ${vio_blas})
+    set(CMAKE_REQUIRED_INCLUDES ${OpenBLAS_INCLUDE_DIRS})
+    # Changing the target BLAS package in an existing build must rerun this probe.
+    unset(VIO_HAVE_CBLAS CACHE)
+    check_cxx_source_compiles("#include <cblas.h>
+        int main() {
+            float x = 0, y = 0;
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                1, 1, 1, 1.0f, &x, 1, &x, 1, 0.0f, &y, 1);
+            return 0;
+        }" VIO_HAVE_CBLAS)
+    cmake_pop_check_state()
+endif()
+if(vio_blas AND VIO_HAVE_CBLAS)
+    target_link_libraries(vio_algorithm PUBLIC ${vio_blas})
+    target_include_directories(vio_algorithm PRIVATE ${OpenBLAS_INCLUDE_DIRS})
+    target_compile_definitions(vio_algorithm PRIVATE SPACEMIT_VSLAM_HAVE_CBLAS=1)
+    message(STATUS "Descriptor matching uses CBLAS (${vio_blas})")
+else()
+    message(STATUS "Descriptor matching uses the reference loop")
+endif()
+
 option(VIO_LK_RVV "Use RISC-V vector instructions in pyramidal LK" ${k3_default})
 if(VIO_LK_RVV)
     if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
@@ -112,7 +155,7 @@ if(SPACEMIT_VSLAM_PREDICTED_LK)
     target_compile_definitions(vio_session PRIVATE SPACEMIT_VSLAM_PREDICTED_LK=1)
 endif()
 option(SPACEMIT_VSLAM_KEYFRAME_SCHEDULING "Alternate full-window and current-state VIO updates when tracking permits" ON)
-set(SPACEMIT_VSLAM_KEYFRAME_INTERVAL 5 CACHE STRING
+set(SPACEMIT_VSLAM_KEYFRAME_INTERVAL 7 CACHE STRING
     "Periodic keyframe stride in processed frames")
 if(NOT SPACEMIT_VSLAM_KEYFRAME_INTERVAL MATCHES "^[1-9][0-9]*$")
     message(FATAL_ERROR "SPACEMIT_VSLAM_KEYFRAME_INTERVAL must be a positive integer")
@@ -137,7 +180,7 @@ if(NOT SPACEMIT_VSLAM_INITIALIZED_MAX_FEATURES MATCHES "^(0|[1-9][0-9]?[0-9]?)$"
 endif()
 target_compile_definitions(vio_session PRIVATE
     SPACEMIT_VSLAM_INITIALIZED_MAX_FEATURES=${SPACEMIT_VSLAM_INITIALIZED_MAX_FEATURES})
-set(SPACEMIT_VSLAM_FULL_WINDOW_MAX_ITERATIONS 0 CACHE STRING
+set(SPACEMIT_VSLAM_FULL_WINDOW_MAX_ITERATIONS 6 CACHE STRING
     "Post-initialization full-window iteration limit (0 uses the solver default)")
 if(NOT SPACEMIT_VSLAM_FULL_WINDOW_MAX_ITERATIONS MATCHES "^(0|[1-9][0-9]?|100)$")
     message(FATAL_ERROR "SPACEMIT_VSLAM_FULL_WINDOW_MAX_ITERATIONS must be an integer in 0..100")
@@ -172,6 +215,9 @@ if(SPACEMIT_VSLAM_WITH_COSPLACE OR SPACEMIT_VSLAM_WITH_ALIKED)
         IMPORTED_LOCATION "${runtime}"
         IMPORTED_NO_SONAME TRUE
         INTERFACE_INCLUDE_DIRECTORIES "${LAS2_ROOT}/thirdparty/onnxruntime/include")
+    if(k3_default)
+        target_compile_definitions(las2_runtime INTERFACE SPACEMIT_VSLAM_USE_SPACEMIT_EP=1)
+    endif()
     install(FILES "${runtime}" DESTINATION lib)
 endif()
 if(SPACEMIT_VSLAM_WITH_COSPLACE)
@@ -212,6 +258,11 @@ if(BUILD_TESTING)
         SPACEMIT_VSLAM_KEYFRAME_SCHEDULING=$<BOOL:${SPACEMIT_VSLAM_KEYFRAME_SCHEDULING}>
         SPACEMIT_VSLAM_KEYFRAME_INTERVAL=${SPACEMIT_VSLAM_KEYFRAME_INTERVAL})
     add_test(NAME spacemit_vslam_status COMMAND spacemit_vslam_status_tests)
+    add_test(NAME spacemit_vslam_orb_snapshot COMMAND spacemit_vslam_status_tests --orb-snapshot)
+    # Exercise the native snapshot even on a board with model paths set in its shell.
+    set_property(TEST spacemit_vslam_orb_snapshot PROPERTY ENVIRONMENT
+        "SPACEMIT_VSLAM_MODEL_DIR=/dev/null" "SPACEMIT_LEARNED_MANIFEST="
+        "SPACEMIT_COSPLACE_CONFIG=" "SPACEMIT_COSPLACE_MODEL=")
     if(SPACEMIT_VSLAM_KEYFRAME_SCHEDULING)
         add_test(NAME spacemit_vslam_deferred_mapping
             COMMAND spacemit_vslam_status_tests --deferred-mapping)
