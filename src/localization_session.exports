@@ -82,3 +82,8 @@ SPACEMIT_VSLAM_CPP_11 {
     _ZN14spacemit_vslam12localization7Session18FinalizeTrajectoryEv;
     _ZN14spacemit_vslam12localization7Session20BuildLocalizationMapE*;
 } SPACEMIT_VSLAM_CPP_10;
+
+SPACEMIT_VSLAM_CPP_12 {
+  global:
+    _ZN14spacemit_vslam12localization7Session18FinalizeTrajectoryEP*;
+} SPACEMIT_VSLAM_CPP_11;

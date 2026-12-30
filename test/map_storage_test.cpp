@@ -28,7 +28,17 @@ void RequireRejected(const fs::path& destination, const vio::GlobalLocalizationM
 }
 
 void CheckMapPublication(const fs::path& root) {
-    vio::GlobalLocalizationView empty;
+    vio::GlobalLocalizationView orb;
+    orb.camera_points.assign(vio::kMinMapLandmarks, Eigen::Vector3f(1, 1, 2));
+    orb.descriptors.resize(orb.camera_points.size());
+    const auto legacy = root / "legacy";
+    sl::WriteMap(legacy, "orb", kCalibration, {orb});
+    if (!fs::exists(legacy / "map.yaml") || fs::exists(legacy / "map.bin") ||
+        sl::IsLearnedArchive(sl::LoadMap(legacy, "orb", kCalibration)))
+        throw std::runtime_error("ORB export changed descriptor family");
+
+    // Missing stereo depths in early views must not switch an ALIKED map to ORB.
+    auto empty = orb;
     empty.learned_profile = vio::AlikedAdapter::GetProfile();
     const auto path = root / "learned";
     RequireRejected(path, {empty});
@@ -47,9 +57,10 @@ void CheckMapPublication(const fs::path& root) {
 
     learned.embedding.assign(512, 0.0F);
     learned.embedding.front() = 1.0F;
-    sl::WriteMap(path, "aliked", kCalibration, {empty, learned});
-    RequireRejected(path, {learned});
-    if (fs::exists(path / ".pending.bin") || !sl::LoadMap(path, "aliked", kCalibration))
+    sl::WriteMap(path, "aliked", kCalibration, {orb, empty, learned});
+    RequireRejected(path, {orb});
+    if (fs::exists(path / "map.yaml") || fs::exists(path / ".pending.bin") ||
+        !sl::IsLearnedArchive(sl::LoadMap(path, "aliked", kCalibration)))
         throw std::runtime_error("Later learned view was lost or replaced");
 
     const auto reserved = root / "reserved";

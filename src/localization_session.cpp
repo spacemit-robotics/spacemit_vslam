@@ -31,6 +31,7 @@
 #include <ctime>
 #include <string_view>
 #include <iterator>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -239,20 +240,11 @@ vio::StereoCalibration GetStereoCalibration(const std::array<Camera, 2>& cameras
     return result;
 }
 
-// The descriptor model and its PnP solver must share projection, independently of LK settings.
+// The query worker can outlive a tracking reset. Keep immutable geometry with the
+// same calibration and image preparation as the tracking frontend.
 struct LocalizationGeometry {
-    static std::array<Camera, 2> SensorCameras(std::array<Camera, 2> cameras) {
-        if (cameras[0].fisheye && cameras[1].fisheye) {
-            for (auto& camera : cameras) {
-                camera.fisheye_x.release();
-                camera.fisheye_y.release();
-            }
-        }
-        return cameras;
-    }
-
     explicit LocalizationGeometry(const std::array<Camera, 2>& source)
-        : cameras(SensorCameras(source)), rectifier(GetStereoCalibration(cameras), true) {
+        : cameras(source), rectifier(GetStereoCalibration(cameras)) {
         calibration = {cameras[0].size, rectifier.camera_, cameras[0].rig_from_camera};
         calibration.rig_from_camera.linear() *= rectifier.rectified_from_left_.transpose();
         const auto& k = calibration.intrinsics;
@@ -495,10 +487,9 @@ struct Session::Impl {
                     throw std::invalid_argument(
                         "VIO requires positive inertial noise densities and random walks");
                 native_body_from_rig_ = ToTransform(imu_calibration.body_from_sensor).inverse();
-                // A camera delivers IMU batches with frames. Tolerate 30 ms of trailing
-                // samples so a delayed batch does not force a live tracking restart.
-                constexpr double kImuTailLimitNs = 30'000'000.0;
-                imu_tail_limit_ns_ = kImuTailLimitNs;
+                // Match the native time window for sensors that deliver IMU batches.
+                imu_tail_limit_ns_ = std::clamp(
+                    1.5e9 / imu_calibration.sample_rate_hz, 12'000'000.0, 50'000'000.0);
                 if (const char* tail_ms = std::getenv("VIO_SDK_IMU_TAIL_LIMIT_MS")) {
                     const std::string text(tail_ms);
                     std::size_t used = 0;
@@ -585,12 +576,12 @@ struct Session::Impl {
         if (keyframes)
             async_keyframes_ = async_keyframes_ && std::string_view(keyframes) == "1";
 #endif
-        if (map_output_ == MapOutput::kSnapshot || !options_.mapping.learned_feature_manifest.empty())
+        if (map_output_ == MapOutput::kSnapshot)
             ResolveModels();
         RebuildTrackingState();
         const char* async = std::getenv("VIO_SDK_ASYNC_INITIALIZATION");
         async_bootstrap_ = IsImuEnabled() && options_.asynchronous_processing &&
-            (!async || std::string_view(async) == "1");
+            async && std::string_view(async) == "1";
         if (async_bootstrap_ || async_keyframes_)
             initialization_worker_ = std::make_unique<vio::AsyncInitialization>();
     }
@@ -680,39 +671,26 @@ struct Session::Impl {
         return geometry_;
     }
 
-    // Bind each worker to its own adapter. The live graph and frozen trajectory share the
-    // same keyframe extraction, differing only in the pose frame used to publish the view.
-    auto MakeViewBuilder(const Eigen::Isometry3d& parent_from_rig) {
-        const auto encoder = EnsurePlace();
-        if (!encoder || learned_manifest_.empty())
-            throw std::invalid_argument("Map building requires both CosPlace and ALIKED");
-        std::shared_ptr<vio::AlikedAdapter> adapter =
-            vio::AlikedAdapter::FromManifest(learned_manifest_);
-        const auto geometry = GetMapGeometry();
-        const Eigen::Isometry3d parent_from_camera =
-            parent_from_rig * geometry->calibration.rig_from_camera;
-        return [geometry, encoder, adapter, parent_from_camera](std::int64_t stamp,
-            const cv::Mat& raw_left, const cv::Mat& raw_right) {
-            const auto left = geometry->RectifyLeft(raw_left);
-            cv::Mat right;
-            geometry->rectifier.RectifyRight(geometry->cameras[1].PrepareImage(raw_right), &right);
-            const auto& camera = geometry->calibration.intrinsics;
-            const auto features =
-                adapter->Extract(stamp, left, right, geometry->camera_k, camera.baseline_m);
-            vio::GlobalLocalizationView view;
-            view.timestamp_ns = stamp;
-            view.map_from_camera = parent_from_camera;
-            view.learned_profile = features.profile;
-            ProjectLearnedLandmarks(features, camera, features.features.size(),
-                view.learned_points, view.learned_descriptors);
-            if (view.learned_points.size() >= vio::kMinMapLandmarks) {
+    // Only the online map snapshot needs descriptor callbacks. The pose-only pass
+    // always uses the native geometric loop detector, even when models are installed.
+    void ConfigureSnapshot(vio::GlobalBackendOptions& settings) {
+        settings.retain_localization_snapshot = true;
+        if (!learned_manifest_.empty()) {
+            std::shared_ptr<vio::AlikedAdapter> adapter =
+                vio::AlikedAdapter::FromManifest(learned_manifest_);
+            const auto geometry = GetMapGeometry();
+            settings.learned_features = [adapter, geometry](
+                const cv::Mat& left, const cv::Mat& right) {
+                return adapter->Extract(0, left, right, geometry->camera_k,
+                    geometry->calibration.intrinsics.baseline_m);
+            };
+        }
+        if (auto encoder = EnsurePlace()) {
+            settings.place_embedding = [encoder](const cv::Mat& left) {
                 std::string error;
-                view.embedding = encoder->Encode(raw_left, &error);
-                if (view.embedding.size() != PlaceEncoder::GetDimension())
-                    throw std::runtime_error("CosPlace encoding failed: " + error);
-            }
-            return view;
-        };
+                return encoder->Encode(left, &error);
+            };
+        }
     }
 
     void RebuildTrackingState() {
@@ -825,7 +803,7 @@ struct Session::Impl {
         // Cap detection and LK work per frame. Increase the feature budget for
         // denser tracking only when the camera frame period allows it.
         static const int kMaxFeatures = [] {
-            constexpr int kDefaultMaxFeatures = 384;
+            constexpr int kDefaultMaxFeatures = 192;
             const char* text = std::getenv("SPACEMIT_VSLAM_MAX_FEATURES");
             if (!text || !*text)
                 return kDefaultMaxFeatures;
@@ -881,22 +859,26 @@ struct Session::Impl {
                 settings.max_keyframes =
                     std::min<std::size_t>(vio::GlobalBackendOptions::kMaxKeyframeLimit,
                         options_.mapping.retained_keyframes);
-            if (map_output_ == MapOutput::kTrajectoryOnly && options_.mapping.loop_verify_learned &&
-                !options_.mapping.learned_feature_manifest.empty()) {
-                settings.build_view = MakeViewBuilder(native_body_from_rig_);
-                const auto& calibration = GetMapGeometry()->calibration;
-                settings.aliked_camera = std::make_shared<vio::WindowCamera>(vio::WindowCamera{
-                    calibration.intrinsics, GetCameraExtrinsics(
-                        native_body_from_rig_ * calibration.rig_from_camera)});
-                settings.max_keyframes = vio::GlobalBackendOptions::kMaxKeyframeLimit;
-            } else if (map_output_ == MapOutput::kSnapshot && !learned_manifest_.empty() &&
-                resolved_place_.IsEnabled())
-                settings.build_view = MakeViewBuilder(native_body_from_rig_);
+            if (map_output_ == MapOutput::kSnapshot)
+                ConfigureSnapshot(settings);
             if (options_.mapping.pending_update_limit)
                 settings.queue_capacity =
                     std::min<std::size_t>(8, options_.mapping.pending_update_limit);
+            std::filesystem::path directory(options_.mapping.telemetry_directory);
+            if (!directory.empty()) {
+                if (map_output_ == MapOutput::kSnapshot) {
+                    // A reset can overlap the previous worker's final export.
+                    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+                    directory /= "run_" + std::to_string(status_.session_id) + "_" +
+                        std::to_string(stamp);
+                }
+                // The native backend owns exclusive creation of the final directory.
+                if (directory.has_parent_path())
+                    std::filesystem::create_directories(directory.parent_path());
+            }
             next_mapper = std::make_unique<vio::GlobalBackend>(
-                calibration_, left, right, options_.mapping.telemetry_directory, settings);
+                calibration_, left, right, directory.string(), settings);
+            telemetry_directory_ = std::move(directory);
         }
         frontend_ = std::move(next_frontend);
         estimator_ = std::move(next_estimator);
@@ -1148,6 +1130,8 @@ struct Session::Impl {
                     bridged = false;
                     if (finished->frontend) {
                         bridged_frontend = std::make_unique<vio::StereoFrontend>(*frontend_);
+                        // Only the completed estimator knows which new stereo IDs survived
+                        // the solve. The live estimator still describes the previous map.
                         const auto bridge = bridged_frontend->AdoptPreparedKeyframe(
                             *finished->frontend, finished->estimator->GetMapTrackIds());
                         if (bridge.accepted &&
@@ -1215,8 +1199,7 @@ struct Session::Impl {
                                 }
                                 mapper_->Submit(pending.mapping_frame,
                                     finished->result->estimates.front(),
-                                    cameras_[0].PrepareImage(pending.left),
-                                    estimator_->GetGravity(), &pending.right, &pending.left);
+                                    pending.left, estimator_->GetGravity(), &pending.right);
                             } catch (const std::exception& error) {
                                 output.map_error = error.what();
                             }
@@ -1340,6 +1323,7 @@ struct Session::Impl {
     std::unique_ptr<RobotFrame> robot_frame_;
     const Options options_;
     const MapOutput map_output_;
+    std::filesystem::path telemetry_directory_;
     const std::array<Camera, 2> cameras_;
     const vio::StereoCalibration calibration_;
     Eigen::Isometry3d native_body_from_rig_ = Eigen::Isometry3d::Identity();
@@ -2186,7 +2170,7 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
                     result = state.estimator_->Process(frame);
                 } else
                     result = state.async_keyframes_ && state.handoff_map_ready_
-                        ? state.ProcessAsyncKeyframe(frame, visual, endpoint, raw_left, raw_right,
+                        ? state.ProcessAsyncKeyframe(frame, visual, endpoint, left, right,
                             output, keyframe_submitted, keyframe_adopted, preparation)
                         : state.estimator_->Process(frame);
                 if (seed_handoff && result.initialized && frame.keyframe &&
@@ -2447,7 +2431,7 @@ TrackingResult Session::Process(const std::vector<InputImage>& images,
     if (state.mapper_) {
         const auto map_started = std::chrono::steady_clock::now();
         try {
-            state.mapper_->Submit(frame, pose, left, gravity_world, &raw_right, &raw_left);
+            state.mapper_->Submit(frame, pose, left, gravity_world, &right);
             if (!state.options_.mapping.asynchronous)
                 state.mapper_->Drain();
             output.map_pose = ExportPose(state.mapper_->Correct(pose), state.native_body_from_rig_);
@@ -2543,23 +2527,68 @@ std::vector<TimedPose> Session::GetTrajectory(std::uint32_t maximum_poses) const
 }
 
 std::vector<TimedPose> Session::FinalizeTrajectory() {
+    return FinalizeTrajectory(nullptr);
+}
+
+std::vector<TimedPose> Session::FinalizeTrajectory(std::vector<std::int64_t>* admitted_stamps_ns) {
     auto& state = Impl::RequireSession(impl_);
-    if (!state.mapper_)
-        throw std::logic_error("Finalizing a trajectory requires a mapping session");
+    const auto& directory = state.telemetry_directory_;
+    if (!state.mapper_ || (admitted_stamps_ns && directory.empty()))
+        throw std::logic_error("Keyframe history requires mapping with a telemetry directory");
+
     state.mapper_->Stop();
-    return GetTrajectory();
+    if (directory.empty())
+        return GetTrajectory();
+
+    // The live snapshot precedes native export refinement. Return the solved IMU poses
+    // written by the backend, converted to the same rig frame as Process().
+    std::ifstream input(directory / "keyframes_map.tum");
+    const auto poses = vio::ReadTum(input);
+    const auto retained = state.mapper_->GetTrajectory();
+    if (poses.size() != retained.size() ||
+        !std::equal(poses.begin(), poses.end(), retained.begin(),
+            [](const auto& a, const auto& b) { return a.time_ns == b.time_ns; }))
+        throw std::runtime_error("Incomplete native keyframe export");
+
+    if (admitted_stamps_ns) {
+        // An asynchronous estimate can refer to an earlier exposure. Admission history
+        // includes the exact timestamps of keyframes later culled from the graph.
+        std::ifstream history(directory / "keyframes_history_odom.tum");
+        const auto admitted = vio::ReadTum(history);
+        if (admitted.size() != state.mapper_->GetStats().admitted)
+            throw std::runtime_error("Incomplete native keyframe history");
+        admitted_stamps_ns->clear();
+        admitted_stamps_ns->reserve(admitted.size());
+        for (const auto& sample : admitted)
+            admitted_stamps_ns->push_back(sample.time_ns);
+    }
+    std::vector<TimedPose> output;
+    output.reserve(poses.size());
+    for (const auto& pose : poses)
+        output.push_back({pose.time_ns, ExportPose(pose, state.native_body_from_rig_)});
+    return output;
 }
 
 std::size_t Session::BuildLocalizationMap(const MapExportRequest& request,
     const std::vector<TimedPose>& poses,
     const std::function<std::vector<InputImage>(std::int64_t)>& load_images) {
     auto& state = Impl::RequireSession(impl_);
+    if (state.mapper_)
+        throw std::logic_error("Build the localization archive in a separate non-mapping session");
     if (!load_images || poses.empty() ||
         poses.size() > vio::GlobalBackendOptions::kMaxKeyframeLimit ||
-        request.destination.empty() || std::filesystem::exists(request.destination))
+        request.destination.empty() || request.destination.find('\0') != std::string::npos ||
+        std::filesystem::exists(request.destination))
         throw std::invalid_argument("Expected keyframes, a stereo reader and a new destination");
-    const auto build_view = state.MakeViewBuilder(Eigen::Isometry3d::Identity());
-    const auto calibration = state.GetMapGeometry()->calibration;
+    const auto encoder = state.EnsurePlace();
+    auto* adapter = state.EnsureQueryLearned();
+    if (!encoder || !adapter)
+        throw std::runtime_error("Localization archive requires CosPlace and ALIKED/LAS2");
+
+    const auto geometry = state.GetMapGeometry();
+    const auto& calibration = geometry->calibration;
+    const auto& camera = calibration.intrinsics;
+    const auto limit = vio::GlobalBackendOptions{}.max_features;
     vio::GlobalLocalizationMap views;
     views.reserve(poses.size());
     std::int64_t previous = -1;
@@ -2571,10 +2600,24 @@ std::size_t Session::BuildLocalizationMap(const MapExportRequest& request,
         const auto stereo = GetStereoImages(state.cameras_, images);
         if (stereo[0].image->timestamp_ns != previous || stereo[1].image->timestamp_ns != previous)
             throw std::invalid_argument("Image and optimized pose exposures differ");
-        auto view = build_view(previous, ToMonoImage(stereo[0]), ToMonoImage(stereo[1]));
+        const auto left = geometry->RectifyLeft(ToMonoImage(stereo[0]));
+        cv::Mat right;
+        geometry->rectifier.RectifyRight(
+            geometry->cameras[1].PrepareImage(ToMonoImage(stereo[1])), &right);
+        const auto features = adapter->Extract(previous, left, right, geometry->camera_k,
+            camera.baseline_m);
+        vio::GlobalLocalizationView view;
+        view.timestamp_ns = previous;
+        view.map_from_camera = ToTransform(pose.pose) * calibration.rig_from_camera;
+        view.learned_profile = features.profile;
+        ProjectLearnedLandmarks(features, camera, limit,
+            view.learned_points, view.learned_descriptors);
         if (view.learned_points.size() < vio::kMinMapLandmarks)
             continue;
-        view.map_from_camera = ToTransform(pose.pose) * calibration.rig_from_camera;
+        std::string error;
+        view.embedding = encoder->Encode(left, &error);
+        if (view.embedding.size() != PlaceEncoder::GetDimension())
+            throw std::runtime_error("CosPlace encoding failed: " + error);
         views.push_back(std::move(view));
     }
     const auto revision =
@@ -2598,8 +2641,6 @@ MapStatistics Session::GetMapStats() const {
         {{"mapping.submitted", static_cast<double>(stats.admitted)},
             {"mapping.integrated", static_cast<double>(stats.integrated)},
             {"mapping.dropped", static_cast<double>(stats.dropped)},
-            {"mapping.aliked_views", static_cast<double>(stats.aliked_views)},
-            {"mapping.aliked_pairs", static_cast<double>(stats.aliked_pairs)},
             {"mapping.verified_loop_count", static_cast<double>(stats.verified_loops)},
             {"mapping.optimization_count", static_cast<double>(stats.optimizations)}}};
 }
@@ -2727,7 +2768,7 @@ TaskId Session::Relocalize(
                     state.map_archive_key_ = key;
                 }
                 LocalFeatureSet query_features = features;
-                if (query_features.features.empty() &&
+                if (query_features.features.empty() && IsLearnedArchive(archive) &&
                     state.options_.extract_query_features && !observation->right.empty()) {
                     if (auto* adapter = state.EnsureQueryLearned()) {
                         const auto& camera_k = geometry->camera_k;
@@ -2766,7 +2807,7 @@ TaskId Session::Relocalize(
                 if (auto encoder = state.EnsurePlace()) {
                     const auto coarse_begin = Clock::now();
                     std::string encode_error;
-                    const auto query_embedding = encoder->Encode(observation->left, &encode_error);
+                    const auto query_embedding = encoder->Encode(rectified, &encode_error);
                     const auto coarse_ms =
                         std::chrono::duration<double, std::milli>(Clock::now() - coarse_begin)
                             .count();
@@ -2780,7 +2821,7 @@ TaskId Session::Relocalize(
                                 << '\n';
                 }
                 const auto search =
-                    SearchArchive(archive, query_features, calibration, prior, extent,
+                    SearchArchive(archive, rectified, query_features, calibration, prior, extent,
                         std::min(Clock::now() + std::chrono::seconds(2),
                             observation->capture_time + retention),
                         shortlist.empty() ? nullptr : &shortlist);

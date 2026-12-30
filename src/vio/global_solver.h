@@ -71,6 +71,26 @@ LoopQualityResult OptimizeVerifiedGlobalMap(GlobalProblem* problem,
     const GlobalSolverOptions& options = {}, double translation_gate = 0.75,
     double rotation_gate = 0.2, double minimum_switch = 0.1,
     const Eigen::Vector3d& gravity_world = Eigen::Vector3d::Zero(), double vertical_gate = 1.0);
+
+/// Counts of retained and rejected data and reprojection errors in pixels.
+struct PointRefinement {
+    int points = 0, dropped_points = 0;
+    int observations = 0, dropped_observations = 0;
+    double initial_median_px = 0, initial_p95_px = 0;
+    double final_median_px = 0, final_p95_px = 0;
+};
+
+/**
+ * @brief Refit landmarks at fixed keyframe poses and remove inconsistent observations.
+ * @param problem Non-null graph whose points and observations are updated in place.
+ * @param max_residual_px Finite, positive reprojection error threshold in pixels.
+ * @param minimum_observations Required inlier count per landmark, from 2 to 16.
+ * @return Retention counts and residual statistics before and after refinement.
+ * @throws std::runtime_error for a null graph or invalid thresholds.
+ */
+PointRefinement RetriangulateGlobalPoints(
+    GlobalProblem* problem, double max_residual_px = 3.0, int minimum_observations = 2);
+
 // Load a versioned persisted rig map with strict count, pose and topology checks.
 GlobalProblem ReadGlobalMap(std::istream& input);
 // Both inputs map local coordinates to the parent; result maps second into first.

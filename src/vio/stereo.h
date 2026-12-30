@@ -44,8 +44,8 @@ TrackResult RefineStereoSeeds(const cv::Mat& left, const cv::Mat& right,
 
 class StereoRectifier {
 public:
-    // Localization matches a dense, zero-disparity fisheye pair. Tracking keeps its LK grid.
-    explicit StereoRectifier(const StereoCalibration& calibration, bool localization = false);
+    // Tracking and localization use the same rectified camera projection.
+    explicit StereoRectifier(const StereoCalibration& calibration);
     void Rectify(const cv::Mat& left, const cv::Mat& right, cv::Mat* output_left,
         cv::Mat* output_right) const;
     void RectifyLeft(const cv::Mat& image, cv::Mat* output) const;

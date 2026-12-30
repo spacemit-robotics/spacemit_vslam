@@ -331,23 +331,16 @@ TrackResult MatchStereoPatches(const cv::Mat& left, const cv::Mat& right,
     return merged;
 }
 
-StereoRectifier::StereoRectifier(const StereoCalibration& calibration, bool localization)
+StereoRectifier::StereoRectifier(const StereoCalibration& calibration)
     : size_(calibration.width, calibration.height) {
     ValidateStereoCalibration(calibration);
     cv::Mat r0, r1, p0, p1, q;
     sparse_fisheye_ = calibration.sparse_fisheye;
-    if (localization && sparse_fisheye_) {
-        cv::fisheye::stereoRectify(calibration.left_k, calibration.left_d, calibration.right_k,
-            calibration.right_d, size_, calibration.right_from_left_rotation,
-            calibration.right_from_left_translation, r0, r1, p0, p1, q,
-            cv::CALIB_ZERO_DISPARITY, size_, 0.0, 1.0);
-    } else {
-        const cv::Mat zero = cv::Mat::zeros(1, 4, CV_64F);
-        cv::stereoRectify(calibration.left_k, sparse_fisheye_ ? zero : calibration.left_d,
-            calibration.right_k, sparse_fisheye_ ? zero : calibration.right_d, size_,
-            calibration.right_from_left_rotation, calibration.right_from_left_translation, r0, r1,
-            p0, p1, q, cv::CALIB_ZERO_DISPARITY, 0.0, size_);
-    }
+    const cv::Mat zero = cv::Mat::zeros(1, 4, CV_64F);
+    cv::stereoRectify(calibration.left_k, sparse_fisheye_ ? zero : calibration.left_d,
+        calibration.right_k, sparse_fisheye_ ? zero : calibration.right_d, size_,
+        calibration.right_from_left_rotation, calibration.right_from_left_translation, r0, r1,
+        p0, p1, q, cv::CALIB_ZERO_DISPARITY, 0.0, size_);
     if (std::abs(p1.at<double>(1, 3)) > 1e-8 || p1.at<double>(0, 3) >= -1e-8)
         throw std::runtime_error("only horizontal positive-disparity stereo rigs supported");
     camera_ = {p0.at<double>(0, 0), p0.at<double>(1, 1), p0.at<double>(0, 2), p0.at<double>(1, 2),
@@ -545,8 +538,8 @@ MotionEstimate EstimateCameraMotion(const std::vector<Eigen::Vector3d>& points,
         cv::theRNG().state = static_cast<uint64_t>(options.seed);
         static const bool kEnableAp3P = [] {
             const char* vio_sdk_ap3p_setting = std::getenv("VIO_SDK_AP3P");
-            return !vio_sdk_ap3p_setting ||
-                (vio_sdk_ap3p_setting[0] == '1' && !vio_sdk_ap3p_setting[1]);
+            return vio_sdk_ap3p_setting && vio_sdk_ap3p_setting[0] == '1' &&
+                !vio_sdk_ap3p_setting[1];
         }();
         const auto solver =
             kEnableAp3P && object.size() >= 12 ? cv::SOLVEPNP_AP3P : cv::SOLVEPNP_EPNP;

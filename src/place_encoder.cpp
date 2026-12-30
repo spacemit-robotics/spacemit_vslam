@@ -16,7 +16,9 @@
 
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/imgproc.hpp>
+#ifdef SPACEMIT_VSLAM_USE_SPACEMIT_EP
 #include <spacemit_ort_env.h>
+#endif
 #include <yaml-cpp/yaml.h>
 
 namespace spacemit_vslam::localization {
@@ -48,10 +50,14 @@ Ort::SessionOptions ReadSessionOptions(const std::string& config) {
     options.SetIntraOpNumThreads(threads);
     options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
     if (provider == "SpaceMITExecutionProvider") {
+#ifdef SPACEMIT_VSLAM_USE_SPACEMIT_EP
         const auto status = Ort::SessionOptionsSpaceMITEnvInit(options);
         if (!status.IsOK())
             throw std::runtime_error(
                 "SpaceMIT EP initialization failed: " + status.GetErrorMessage());
+#else
+        throw std::invalid_argument("CosPlace SpaceMITExecutionProvider requires a K3 build");
+#endif
     } else if (provider != "CPUExecutionProvider") {
         throw std::invalid_argument("Unsupported CosPlace execution provider");
     }

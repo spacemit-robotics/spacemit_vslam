@@ -5,11 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "vio/global_solver.h"
-#include "vio/global_backend.h"
 #ifdef VIO_GLOBAL_EXPLICIT_QR
 #include "vio/global_qr.h"
 #endif
 
+#include <Eigen/Eigenvalues>
 #include <Eigen/QR>
 #include <algorithm>
 #include <chrono>
@@ -107,9 +107,7 @@ void ValidatePose(const PoseSample& pose) {
 }
 
 void ValidateGlobalProblem(const GlobalProblem& problem, const GlobalSolverOptions& options) {
-    // Offline PGO retains the full trajectory. Keep the smaller bound for joint BA.
-    const auto pose_limit = options.bundle_adjustment ? 256 : GlobalBackendOptions::kMaxKeyframeLimit;
-    if (problem.poses.empty() || problem.poses.size() > pose_limit || problem.points.size() > 8192 ||
+    if (problem.poses.empty() || problem.poses.size() > 512 || problem.points.size() > 8192 ||
         problem.observations.size() > 131072 || problem.edges.size() > 4096 ||
         options.iterations < 1 || options.iterations > 100 || !std::isfinite(options.damping) ||
         options.damping <= 0 || !std::isfinite(options.huber) || options.huber <= 0 ||
@@ -320,7 +318,254 @@ GlobalSolverResult Solve(GlobalProblem* problem, const GlobalSolverOptions& opti
     }
     return result;
 }
+
+struct PointSighting {
+    std::size_t state = 0, camera = 0;
+    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+};
+// Camera centre and unit ray in the map frame for one pixel observation.
+bool PixelRay(const GlobalProblem& problem, const PointSighting& s, Eigen::Vector3d* centre,
+    Eigen::Vector3d* ray) {
+    const auto& camera = problem.cameras[s.camera];
+    const auto& pose = problem.poses[s.state];
+    const auto& k = camera.intrinsics;
+    if (!std::isfinite(k.fx) || !std::isfinite(k.fy) || k.fx <= 0 || k.fy <= 0)
+        return false;
+    const Eigen::Vector3d camera_point(
+        (s.pixel.x() - k.cx) / k.fx, (s.pixel.y() - k.cy) / k.fy, 1.0);
+    const Eigen::Matrix3d world_from_camera =
+        pose.orientation.toRotationMatrix() * camera.extrinsics.body_from_camera.toRotationMatrix();
+    const Eigen::Vector3d origin = pose.position +
+        pose.orientation.toRotationMatrix() * camera.extrinsics.camera_origin_in_body;
+    const Eigen::Vector3d direction = world_from_camera * camera_point;
+    if (!direction.allFinite() || direction.squaredNorm() <= 1e-12)
+        return false;
+    *centre = origin;
+    *ray = direction.normalized();
+    return true;
+}
+
+// Linear multi-view triangulation: the point minimising the sum of squared
+// distances to every viewing ray. Closed form, no depth prior, no seed needed.
+bool TriangulateLinear(const GlobalProblem& problem, const std::vector<PointSighting>& sightings,
+    const std::vector<char>& active, Eigen::Vector3d* point) {
+    Eigen::Matrix3d normal = Eigen::Matrix3d::Zero();
+    Eigen::Vector3d rhs = Eigen::Vector3d::Zero();
+    int used = 0;
+    for (std::size_t i = 0; i < sightings.size(); ++i) {
+        if (!active[i])
+            continue;
+        Eigen::Vector3d centre, ray;
+        if (!PixelRay(problem, sightings[i], &centre, &ray))
+            continue;
+        const Eigen::Matrix3d projector = Eigen::Matrix3d::Identity() - ray * ray.transpose();
+        normal += projector;
+        rhs += projector * centre;
+        ++used;
+    }
+    if (used < 2)
+        return false;
+    // A pair of nearly parallel rays leaves the depth direction unobservable.
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(normal);
+    if (eigen.eigenvalues()(0) < 1e-9 * std::max(1.0, eigen.eigenvalues()(2)))
+        return false;
+    const Eigen::Vector3d solved = normal.ldlt().solve(rhs);
+    if (!solved.allFinite())
+        return false;
+    *point = solved;
+    return true;
+}
+
+double SightingResidualPx(
+    const GlobalProblem& problem, const PointSighting& s, const Eigen::Vector3d& point) {
+    InertialState state;
+    state.position = problem.poses[s.state].position;
+    state.world_from_body = problem.poses[s.state].orientation;
+    const auto& camera = problem.cameras[s.camera];
+    try {
+        return Reproject(state, point, s.pixel, camera.intrinsics, camera.extrinsics, 1.0)
+            .residual.norm();
+    } catch (const std::runtime_error&) {
+        return std::numeric_limits<double>::infinity();
+    }
+}
+
+// Gauss-Newton polish of one point against its kept pixels, poses fixed.
+void RefinePoint(const GlobalProblem& problem, const std::vector<PointSighting>& sightings,
+    const std::vector<char>& active, Eigen::Vector3d* point) {
+    for (int iteration = 0; iteration < 4; ++iteration) {
+        Eigen::Matrix3d hessian = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d gradient = Eigen::Vector3d::Zero();
+        int used = 0;
+        for (std::size_t i = 0; i < sightings.size(); ++i) {
+            if (!active[i])
+                continue;
+            InertialState state;
+            state.position = problem.poses[sightings[i].state].position;
+            state.world_from_body = problem.poses[sightings[i].state].orientation;
+            const auto& camera = problem.cameras[sightings[i].camera];
+            ReprojectionFactor factor;
+            try {
+                factor = Reproject(
+                    state, *point, sightings[i].pixel, camera.intrinsics, camera.extrinsics, 1.0);
+            } catch (const std::runtime_error&) {
+                continue;
+            }
+            hessian += factor.point_jacobian.transpose() * factor.point_jacobian;
+            gradient += factor.point_jacobian.transpose() * factor.residual;
+            ++used;
+        }
+        if (used < 2)
+            return;
+        hessian.diagonal().array() += 1e-9;
+        const Eigen::Vector3d step = hessian.ldlt().solve(-gradient);
+        if (!step.allFinite())
+            return;
+        *point += step;
+        if (step.squaredNorm() < 1e-18)
+            return;
+    }
+}
 }  // namespace
+
+PointRefinement RetriangulateGlobalPoints(
+    GlobalProblem* problem, double max_residual_px, int minimum_observations) {
+    if (!problem)
+        throw std::runtime_error("null global problem");
+    if (!std::isfinite(max_residual_px) || max_residual_px <= 0 || minimum_observations < 2 ||
+        minimum_observations > 16)
+        throw std::runtime_error("invalid point refinement budgets");
+    PointRefinement report;
+    const auto points = problem->points.size();
+    std::vector<std::vector<std::size_t>> by_point(points);
+    for (std::size_t i = 0; i < problem->observations.size(); ++i) {
+        const auto& obs = problem->observations[i];
+        if (obs.point < points && obs.state < problem->poses.size() &&
+            obs.camera < problem->cameras.size())
+            by_point[obs.point].push_back(i);
+    }
+    std::vector<char> keep_observation(problem->observations.size(), 0);
+    std::vector<GlobalPoint> refined;
+    refined.reserve(points);
+    std::vector<double> before, after;
+    std::vector<std::size_t> remap(points, std::numeric_limits<std::size_t>::max());
+    for (std::size_t point = 0; point < points; ++point) {
+        const auto& indices = by_point[point];
+        if (indices.size() < static_cast<std::size_t>(minimum_observations))
+            continue;
+        std::vector<PointSighting> sightings;
+        sightings.reserve(indices.size());
+        for (const auto index : indices) {
+            const auto& obs = problem->observations[index];
+            sightings.push_back({obs.state, obs.camera, obs.pixel});
+        }
+        for (const auto& s : sightings)
+            before.push_back(SightingResidualPx(*problem, s, problem->points[point].position));
+        std::vector<char> active(sightings.size(), 1);
+        Eigen::Vector3d position = problem->points[point].position;
+        bool solved = false;
+        const auto floor = static_cast<std::size_t>(minimum_observations);
+        for (int round = 0; round < 24; ++round) {
+            Eigen::Vector3d trial = position;
+            if (!TriangulateLinear(*problem, sightings, active, &trial))
+                break;
+            RefinePoint(*problem, sightings, active, &trial);
+            if (!trial.allFinite())
+                break;
+            position = trial;
+            solved = true;
+            std::vector<char> next(sightings.size(), 0);
+            std::size_t kept = 0, worst = sightings.size();
+            double worst_residual = -1;
+            for (std::size_t i = 0; i < sightings.size(); ++i) {
+                if (!active[i])
+                    continue;
+                const double residual = SightingResidualPx(*problem, sightings[i], position);
+                if (residual <= max_residual_px) {
+                    next[i] = 1;
+                    ++kept;
+                } else if (residual > worst_residual) {
+                    worst = i;
+                    worst_residual = residual;
+                }
+            }
+            if (kept >= floor) {
+                if (next == active)
+                    break;
+                active.swap(next);
+                continue;
+            }
+            // Too few views agree at once, which happens when the seed was far enough
+            // off that its own outliers pulled the first fit: drop the single worst
+            // sighting and fit again rather than giving the point up.
+            if (worst == sightings.size())
+                break;
+            active[worst] = 0;
+            std::size_t remaining = 0;
+            for (const auto flag : active)
+                remaining += flag ? 1 : 0;
+            if (remaining < floor)
+                break;
+        }
+        if (!solved)
+            continue;
+        // The trimming above can drop a good sighting while a bad one is still holding
+        // the fit off, so decide the surviving set once more against the final point.
+        std::vector<double> residuals(sightings.size(), 0);
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < sightings.size(); ++i) {
+            residuals[i] = SightingResidualPx(*problem, sightings[i], position);
+            active[i] = residuals[i] <= max_residual_px ? 1 : 0;
+            kept += active[i] ? 1 : 0;
+        }
+        if (kept < floor)
+            continue;
+        for (std::size_t i = 0; i < sightings.size(); ++i)
+            if (active[i]) {
+                after.push_back(residuals[i]);
+                keep_observation[indices[i]] = 1;
+            }
+        remap[point] = refined.size();
+        refined.push_back({problem->points[point].id, position});
+    }
+    if (refined.empty())
+        return report;
+    std::vector<WindowObservation> observations;
+    observations.reserve(problem->observations.size());
+    for (std::size_t i = 0; i < problem->observations.size(); ++i) {
+        if (!keep_observation[i])
+            continue;
+        WindowObservation obs = problem->observations[i];
+        obs.point = remap[obs.point];
+        observations.push_back(obs);
+    }
+    report.points = static_cast<int>(refined.size());
+    report.dropped_points = static_cast<int>(points - refined.size());
+    report.observations = static_cast<int>(observations.size());
+    report.dropped_observations =
+        static_cast<int>(problem->observations.size() - observations.size());
+    const auto median = [](std::vector<double> values) {
+        if (values.empty())
+            return 0.0;
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+    const auto percentile = [](std::vector<double> values, double fraction) {
+        if (values.empty())
+            return 0.0;
+        std::sort(values.begin(), values.end());
+        const auto index = static_cast<std::size_t>(
+            std::min<double>(values.size() - 1, fraction * (values.size() - 1)));
+        return values[index];
+    };
+    report.initial_median_px = median(before);
+    report.initial_p95_px = percentile(before, 0.95);
+    report.final_median_px = median(after);
+    report.final_p95_px = percentile(after, 0.95);
+    problem->points = std::move(refined);
+    problem->observations = std::move(observations);
+    return report;
+}
 
 PoseSample RelativeGlobalPose(const PoseSample& first, const PoseSample& second) {
     PoseSample relative;
